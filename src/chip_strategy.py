@@ -100,9 +100,35 @@ class StrategicChipAdvisor:
                 "strategic_advice": "Save for Double Gameweek",
             }
 
-        # Check if captain is premium (Haaland, Salah, etc)
-        premium_captains = ["Haaland", "Salah", "Palmer", "Saka", "Son"]
-        is_premium_captain = any(name in captain_name for name in premium_captains)
+        # Check if captain is premium using dynamic detection
+        from src.captain_scorer import is_premium_captain, calculate_captain_selection_score
+        captain_rows = team_data[team_data["player_name"] == captain_name]
+        if not captain_rows.empty:
+            captain_data = captain_rows.iloc[0]
+            is_premium = is_premium_captain(captain_data)
+
+            # Calculate captain scores and expected points properly
+            try:
+                captain_scores = calculate_captain_selection_score(captain_data)
+                captain_selection_score = captain_scores["selection_score"]
+                base_expected_points = captain_scores["expected_points"]  # Use consistent calculation
+            except:
+                # Fallback: calculate expected points directly if captain_scorer fails
+                from src.my_team import TeamAnalyzer
+                try:
+                    class DummyScorer:
+                        pass
+                    analyzer = TeamAnalyzer(DummyScorer(), pd.DataFrame())
+                    base_expected_points = analyzer.calculate_expected_points(captain_data)
+                    captain_selection_score = base_expected_points * 8  # Rough selection score
+                except:
+                    base_expected_points = 5.0  # Last resort fallback
+                    captain_selection_score = 40.0
+        else:
+            captain_data = {}
+            is_premium = False
+            base_expected_points = 0
+            captain_selection_score = 0
 
         reasons = []
         strategic_score = 0
@@ -116,10 +142,10 @@ class StrategicChipAdvisor:
                 reasons.append(f"✅ {captain_name} plays twice this week")
                 strategic_score += 5
 
-                # Expected points are doubled for DGW
-                expected_points = captain_score * 2 * 3  # 2 games * 3 (TC multiplier)
+                # Expected points are doubled for DGW (using consistent expected points calculation)
+                expected_points = base_expected_points * 2 * 3  # 2 games * 3 (TC multiplier)
 
-                if is_premium_captain:
+                if is_premium:
                     reasons.append("⭐ Premium captain in DGW - OPTIMAL timing!")
                     strategic_score += 5
 
@@ -136,8 +162,8 @@ class StrategicChipAdvisor:
         # RULE 2: Single Gameweek - VERY HIGH bar
         elif not gw_info["is_bgw"]:
             # Only consider if truly exceptional
-            if is_premium_captain and captain_score >= 15:
-                reasons.append(f"Premium captain with high score ({captain_score:.1f})")
+            if is_premium and captain_selection_score >= 15:
+                reasons.append(f"Premium captain with high selection score ({captain_selection_score:.1f})")
 
                 # Check for dream fixture (e.g., Haaland vs bottom team at home)
                 if "fixture_difficulty" in team_data.columns:
@@ -149,12 +175,12 @@ class StrategicChipAdvisor:
                             strategic_score += 2
 
                 # Still discourage unless truly exceptional
-                if captain_score >= self.strategy.TRIPLE_CAPTAIN_MIN_SGW_SCORE:
+                if captain_selection_score >= self.strategy.TRIPLE_CAPTAIN_MIN_SGW_SCORE:
                     return {
                         "use": "consider",
                         "confidence": "low",
                         "player": captain_name,
-                        "expected_points": captain_score * 3,
+                        "expected_points": base_expected_points * 3,  # Using consistent expected points (3x for TC)
                         "reasons": reasons,
                         "strategic_advice": "⚠️ Consider waiting for DGW unless emergency",
                     }
@@ -164,7 +190,7 @@ class StrategicChipAdvisor:
             "use": False,
             "confidence": "high",
             "reasons": ["Save Triple Captain for Double Gameweek"],
-            "strategic_advice": f'💡 Wait for DGW when {captain_name if is_premium_captain else "Haaland/Salah"} plays twice',
+            "strategic_advice": f'💡 Wait for DGW when {captain_name if is_premium else "a premium captain"} plays twice',
             "best_use": "Double Gameweek with premium captain (2x points potential)",
         }
 

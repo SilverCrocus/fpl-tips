@@ -4,6 +4,7 @@ Implements FPL best practices for evaluating -4 point hits
 """
 
 from dataclasses import dataclass
+from typing import Optional
 
 import pandas as pd
 
@@ -29,6 +30,11 @@ class TransferStrategy:
     PREMIUM_PRICE = 11.0  # Players above this are premium
     CAPTAIN_SCORE_THRESHOLD = 8.0  # Expected score for captaincy candidate
 
+    # Fixture quality thresholds
+    SIGNIFICANT_FIXTURE_SWING = 1.0  # Change of 1.0+ in avg difficulty is significant
+    EASY_FIXTURE_THRESHOLD = 2.0  # Fixtures rated 2 or below are "easy"
+    HARD_FIXTURE_THRESHOLD = 4.0  # Fixtures rated 4 or above are "hard"
+
 
 class StrategicTransferEvaluator:
     """
@@ -37,21 +43,41 @@ class StrategicTransferEvaluator:
     - Short-term payback periods
     - Strategic factors (injuries, captaincy, fixtures)
     - FPL community best practices
+    - Multi-gameweek fixture quality (NEW)
     """
 
-    def __init__(self, data: pd.DataFrame, scorer=None):
+    def __init__(
+        self,
+        data: pd.DataFrame,
+        scorer=None,
+        fixture_analyzer: Optional[object] = None,
+        current_gw: Optional[int] = None
+    ):
+        """Initialize strategic transfer evaluator
+
+        Args:
+            data: Player data DataFrame
+            scorer: Scorer object for player evaluation
+            fixture_analyzer: Optional FixtureAnalyzer for multi-GW fixture analysis
+            current_gw: Current gameweek number (required if using fixture_analyzer)
+        """
         self.data = data
         self.scorer = scorer
         self.strategy = TransferStrategy()
+        self.fixture_analyzer = fixture_analyzer
+        self.current_gw = current_gw
 
     def convert_model_score_to_expected_points(self, model_score: float, position: str) -> float:
         """
         Convert model score to expected FPL points
 
-        Model scores are relative rankings (0-100 scale)
+        Model scores are relative rankings from the scoring model
         Expected points should be realistic FPL predictions
+
+        Note: This conversion should be consistent across the application
         """
         # Position-specific conversion factors based on typical FPL scoring
+        # These are calibrated to convert from the weighted score to expected FPL points
         conversion_factors = {
             "GK": 0.04,  # GKs typically score 2-6 points
             "DEF": 0.05,  # Defenders typically score 2-8 points
@@ -66,8 +92,10 @@ class StrategicTransferEvaluator:
             "FWD": 2.0,  # Playing points
         }
 
-        factor = conversion_factors.get(position, 0.05)
-        base = base_points.get(position, 2.0)
+        if position not in conversion_factors:
+            raise ValueError(f"Invalid position: {position}. Must be one of GK, DEF, MID, FWD")
+        factor = conversion_factors[position]
+        base = base_points[position]
 
         # Convert model score to expected points
         expected_points = base + (model_score * factor)
@@ -75,6 +103,9 @@ class StrategicTransferEvaluator:
         # Cap at realistic maximums
         max_points = {"GK": 12, "DEF": 15, "MID": 20, "FWD": 18}
         expected_points = min(expected_points, max_points.get(position, 15))
+
+        # Ensure minimum points for playing players
+        expected_points = max(expected_points, 2.0)  # Minimum 2 points for playing
 
         return expected_points
 
@@ -180,17 +211,49 @@ class StrategicTransferEvaluator:
             modifiers["captain_boost"] = self.strategy.CAPTAIN_MULTIPLIER
             modifiers["total_modifier"] += 2.0  # Bonus for captain potential
 
-        # 3. Fixture swing check
+        # 3. Fixture swing check (ENHANCED with multi-GW analysis)
         if not isinstance(player_out, dict) and not isinstance(player_in, dict):
-            out_fixture_difficulty = player_out.get("fixture_difficulty", 3)
-            in_fixture_difficulty = player_in.get("fixture_difficulty", 3)
+            # Try multi-GW fixture analysis first
+            if self.fixture_analyzer and self.current_gw:
+                try:
+                    # Compare fixtures over next 5 gameweeks
+                    fixture_comparison = self.fixture_analyzer.compare_fixture_runs(
+                        player_out, player_in, self.current_gw, horizon=5
+                    )
 
-            # Significant fixture swing (e.g., difficulty 5 to 2)
-            fixture_diff = out_fixture_difficulty - in_fixture_difficulty
-            if fixture_diff >= 2:
-                modifiers["has_fixture_swing"] = True
-                modifiers["fixture_swing_value"] = fixture_diff
-                modifiers["total_modifier"] += fixture_diff * 0.5
+                    # Check for significant fixture swing
+                    if fixture_comparison["has_significant_swing"]:
+                        fixture_change = fixture_comparison["avg_diff_change"]
+
+                        # Negative change = easier fixtures coming (GOOD)
+                        if fixture_change <= -self.strategy.SIGNIFICANT_FIXTURE_SWING:
+                            modifiers["has_fixture_swing"] = True
+                            modifiers["fixture_swing_value"] = -fixture_change  # Make positive for display
+                            modifiers["total_modifier"] += abs(fixture_change) * 1.5  # Increased from 0.5
+                            modifiers["fixture_verdict"] = fixture_comparison["verdict"]
+
+                        # Positive change = harder fixtures coming (BAD) - penalize transfer
+                        elif fixture_change >= self.strategy.SIGNIFICANT_FIXTURE_SWING:
+                            modifiers["has_fixture_swing"] = True
+                            modifiers["fixture_swing_value"] = fixture_change  # Keep positive (bad)
+                            modifiers["total_modifier"] -= abs(fixture_change) * 1.5  # Penalty
+                            modifiers["fixture_verdict"] = fixture_comparison["verdict"]
+
+                except Exception as e:
+                    # Fallback to single-GW fixture check
+                    pass
+
+            # Fallback: Use current gameweek fixture difficulty only
+            if not modifiers.get("has_fixture_swing"):
+                out_fixture_difficulty = player_out.get("fixture_difficulty", 3)
+                in_fixture_difficulty = player_in.get("fixture_difficulty", 3)
+
+                # Significant fixture swing (e.g., difficulty 5 to 2)
+                fixture_diff = out_fixture_difficulty - in_fixture_difficulty
+                if fixture_diff >= 2:
+                    modifiers["has_fixture_swing"] = True
+                    modifiers["fixture_swing_value"] = fixture_diff
+                    modifiers["total_modifier"] += fixture_diff * 0.5
 
         # 4. Double gameweek check
         if not isinstance(player_in, dict):
@@ -272,9 +335,13 @@ class StrategicTransferEvaluator:
             reasons.append(f"👑 Captain candidate (price: £{player_in['price']:.1f}m)")
 
         if modifiers["has_fixture_swing"]:
-            reasons.append(
-                f"📈 Favorable fixture swing (diff: {modifiers['fixture_swing_value']:.1f})"
-            )
+            # Use enhanced fixture verdict if available
+            if "fixture_verdict" in modifiers:
+                reasons.append(f"📊 {modifiers['fixture_verdict']}")
+            else:
+                reasons.append(
+                    f"📈 Favorable fixture swing (diff: {modifiers['fixture_swing_value']:.1f})"
+                )
 
         if modifiers["is_dgw_player"]:
             reasons.append("🎯 Double Gameweek player")
@@ -303,6 +370,115 @@ class StrategicTransferEvaluator:
         # -4 hit needs to be recovered
         payback_weeks = 4.0 / point_gain_per_week
         return round(payback_weeks, 1)
+
+    def evaluate_wait_strategy(
+        self, free_transfers_available: int, transfers_needed: int
+    ) -> Optional[str]:
+        """
+        Evaluate if waiting a week is better than taking hits now
+
+        Args:
+            free_transfers_available: Current free transfers
+            transfers_needed: Total transfers needed
+
+        Returns:
+            Advice string if waiting is beneficial, None otherwise
+        """
+        # Calculate free transfers next week (max 2)
+        next_week_free = min(free_transfers_available + 1, 2)
+
+        # If waiting gives us enough free transfers for all moves
+        if next_week_free >= transfers_needed:
+            return f"💡 WAIT - next week you'll have {next_week_free} free transfers (enough for all)"
+
+        # Calculate hit savings from waiting
+        hits_now = max(0, transfers_needed - free_transfers_available)
+        hits_later = max(0, transfers_needed - next_week_free)
+        hit_savings = (hits_now - hits_later) * 4
+
+        # If waiting saves at least 1 hit (4 points)
+        if hit_savings >= 4:
+            return f"💡 CONSIDER WAITING - saves {hit_savings} pts in hits (do {hits_now} hits now vs {hits_later} hits next week)"
+
+        return None
+
+    def evaluate_transfer_package(
+        self,
+        hit_transfers: list[tuple],
+        free_transfers_available: int
+    ) -> dict:
+        """
+        Evaluate a package of multiple hit transfers together
+
+        Args:
+            hit_transfers: List of (player_out, player_in) tuples for HIT transfers only
+            free_transfers_available: Number of free transfers (for context)
+
+        Returns:
+            Dict with package recommendation
+        """
+        total_hits = len(hit_transfers)
+
+        if total_hits == 0:
+            return {
+                "recommendation": "N/A",
+                "confidence": "N/A",
+                "reasoning": "All transfers are free",
+                "total_cost": 0,
+                "total_gain": 0,
+                "net_value": 0
+            }
+
+        # Calculate cumulative value of ALL hit transfers
+        total_gain = 0
+        for player_out, player_in in hit_transfers:
+            if player_out is None or player_in is None:
+                continue
+            gain = self.calculate_point_gain(player_out, player_in)
+            total_gain += gain
+
+        total_cost = total_hits * 4
+        net_value = total_gain - total_cost
+
+        # Evaluate wait strategy
+        total_transfers_needed = free_transfers_available + total_hits
+        wait_analysis = self.evaluate_wait_strategy(
+            free_transfers_available, total_transfers_needed
+        )
+
+        # Decision logic
+        if net_value < 0:
+            return {
+                "recommendation": "AVOID",
+                "confidence": "high",
+                "reasoning": f"Package loses {abs(net_value):.1f} pts ({total_gain:.1f} gain - {total_cost} cost)",
+                "total_cost": total_cost,
+                "total_gain": total_gain,
+                "net_value": net_value,
+                "total_hits": total_hits,
+                "wait_advice": wait_analysis
+            }
+        elif net_value < 4:
+            return {
+                "recommendation": "CONSIDER",
+                "confidence": "medium",
+                "reasoning": f"Marginal value ({net_value:.1f} pts net)",
+                "total_cost": total_cost,
+                "total_gain": total_gain,
+                "net_value": net_value,
+                "total_hits": total_hits,
+                "wait_advice": wait_analysis
+            }
+        else:
+            return {
+                "recommendation": "TAKE",
+                "confidence": "high",
+                "reasoning": f"Strong value ({net_value:.1f} pts net)",
+                "total_cost": total_cost,
+                "total_gain": total_gain,
+                "net_value": net_value,
+                "total_hits": total_hits
+            }
 
     def evaluate_multiple_hits(
         self, transfers: list[tuple[pd.Series, pd.Series]], free_transfers: int = 1

@@ -5,10 +5,11 @@ Uses Mixed Integer Linear Programming for optimal transfer, captain, and chip de
 
 import logging
 from dataclasses import dataclass
+from typing import Optional
 
 import pandas as pd
 import pulp
-from src.captain_scorer import calculate_captain_score
+from src.captain_scorer import calculate_captain_selection_score
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +35,25 @@ class MILPTransferOptimizer:
     - Expected points over multiple gameweeks
     """
 
-    def __init__(self, scorer, data: pd.DataFrame):
+    def __init__(
+        self,
+        scorer,
+        data: pd.DataFrame,
+        fixture_analyzer: Optional[object] = None,
+        current_gw: Optional[int] = None
+    ):
+        """Initialize MILP transfer optimizer
+
+        Args:
+            scorer: Scorer object for player evaluation
+            data: Player data DataFrame
+            fixture_analyzer: Optional FixtureAnalyzer for multi-GW fixture analysis
+            current_gw: Current gameweek number (required if using fixture_analyzer)
+        """
         self.scorer = scorer
         self.data = data
+        self.fixture_analyzer = fixture_analyzer
+        self.current_gw = current_gw
 
     def optimize_transfers(
         self,
@@ -66,13 +83,21 @@ class MILPTransferOptimizer:
         if "has_real_odds" in all_players.columns:
             all_players = all_players[all_players["has_real_odds"]]
 
+        # Filter out unavailable players (suspended/injured/unavailable) before optimization
+        if "status" in all_players.columns:
+            initial_count = len(all_players)
+            all_players = all_players[~all_players["status"].isin(['s', 'i', 'u'])]
+            filtered_count = initial_count - len(all_players)
+            if filtered_count > 0:
+                logger.info(f"Filtered out {filtered_count} unavailable players (suspended/injured/unavailable)")
+
         # Get current team and available players
         # Filter out players not in our data (fail-fast principle - no data, no optimization)
         valid_current_ids = [pid for pid in current_team_ids if pid in all_players["player_id"].values]
         missing_ids = set(current_team_ids) - set(valid_current_ids)
         if missing_ids:
             logger.warning(f"Players {missing_ids} not in database - excluding from optimization")
-        
+
         current_team = all_players[all_players["player_id"].isin(valid_current_ids)]
         available_players = all_players[~all_players["player_id"].isin(valid_current_ids)]
         
@@ -90,11 +115,43 @@ class MILPTransferOptimizer:
         available_players = available_players[available_players["price"] <= max_available_budget]
 
         # CRITICAL: Filter out players with insufficient playing time
-        # Require at least 180 minutes (2 full games) to consider for transfers
-        MIN_MINUTES_THRESHOLD = 180
+        # Single-gameweek data: require at least 60 minutes in current GW
+        MIN_MINUTES_THRESHOLD = 60
         if "minutes" in available_players.columns:
             available_players = available_players[available_players["minutes"] >= MIN_MINUTES_THRESHOLD]
             logger.info(f"Filtered to {len(available_players)} players with >= {MIN_MINUTES_THRESHOLD} minutes")
+
+        # VALIDATION: Check if enough players remain for meaningful optimization
+        MIN_VIABLE_POOL = 20  # Need at least 20 eligible players for diverse transfer options
+        if len(available_players) < MIN_VIABLE_POOL:
+            # Count players with real odds (safe pandas filtering)
+            players_with_odds = len(all_players[all_players['has_real_odds']]) if 'has_real_odds' in all_players.columns else len(all_players)
+
+            logger.error(
+                f"Insufficient player pool after filtering: {len(available_players)} eligible players "
+                f"(minimum {MIN_VIABLE_POOL} required for meaningful optimization)\n"
+                f"Filter cascade breakdown:\n"
+                f"  - Starting pool: {len(all_players)} players\n"
+                f"  - After odds filter: {players_with_odds} players\n"
+                f"  - After excluding current team: {len(available_players) + len(current_team)} players\n"
+                f"  - After budget filter: {len(available_players)} players\n"
+                f"  - After minutes filter: {len(available_players)} players"
+            )
+            return MILPTransferResult(
+                transfers_out=[],
+                transfers_in=[],
+                total_cost=0,
+                expected_points_gain=0,
+                new_team_value=current_team["price"].sum(),
+                optimization_status=(
+                    f"Insufficient_Players: Only {len(available_players)} eligible players found "
+                    f"(need at least {MIN_VIABLE_POOL}). This often happens when:\n"
+                    f"  • Early in the season (low minutes accumulation)\n"
+                    f"  • Incomplete database (run 'fetch-data' to refresh)\n"
+                    f"  • Missing bookmaker odds data\n"
+                    f"💡 Solution: Run 'uv run python fpl.py fetch-data' to populate complete data"
+                ),
+            )
 
         # Create the optimization problem
         prob = pulp.LpProblem("Transfer_Optimization", pulp.LpMaximize)
@@ -114,18 +171,103 @@ class MILPTransferOptimizer:
                 f"buy_{player['player_id']}", cat="Binary"
             )
 
+        # Helper: Calculate lineup weight (starting XI vs bench)
+        def calculate_lineup_weight(player, current_team_df):
+            """
+            Determine if player is likely to start (1.0) or be benched (0.15)
+
+            Uses same logic as get_lineup_suggestion() to determine starting XI.
+            Starting XI players get full weight, bench gets 15% weight.
+
+            Args:
+                player: Player Series/dict to evaluate
+                current_team_df: DataFrame of current team (15 players)
+
+            Returns:
+                1.0 if likely starter, 0.15 if likely bench player
+            """
+            position = player.get("position")
+
+            # Get all players in same position from current team
+            pos_players = current_team_df[current_team_df["position"] == position].copy()
+
+            # Calculate lineup score (same as my_team.py line 450-456)
+            # Higher score = more likely to start
+            # Prioritize model_score (expected points) over form
+            pos_players["lineup_score"] = (
+                pos_players.get("form", 0).fillna(0) * 0.5 +
+                pos_players.get("model_score", 0).fillna(0) * 2
+            )
+
+            # Determine minimum starting spots by position (3-4-3 min formation)
+            starting_spots = {
+                "GK": 1,   # Always 1 GK
+                "DEF": 3,  # Minimum 3 defenders
+                "MID": 3,  # Minimum 3 midfielders
+                "FWD": 1   # Minimum 1 forward
+            }
+
+            # Sort players in position by lineup score (best first)
+            pos_players_sorted = pos_players.sort_values("lineup_score", ascending=False)
+
+            # Find player's rank in their position
+            player_id = player.get("player_id")
+            try:
+                player_rank = list(pos_players_sorted["player_id"]).index(player_id) + 1
+            except (ValueError, KeyError):
+                # Player not found in current team (new signing) - assume starter quality
+                return 1.0
+
+            # If in top N for position, likely starter (1.0x weight)
+            # Otherwise bench (0.15x weight - still has some value for rotation/injuries)
+            min_starters = starting_spots.get(position, 3)
+            return 1.0 if player_rank <= min_starters else 0.15
+
         # Calculate expected points over horizon
         # Account for form trends and fixture difficulty
         def calculate_expected_points(player, horizon_weeks):
             base_score = player["model_score"]
 
-            # Adjust for fixture difficulty over horizon
-            if "fixture_diff_next5" in player:
-                fixture_factor = (5 - player["fixture_diff_next5"]) / 5
-                base_score *= 1 + fixture_factor * 0.2
+            # Calculate base expected points (with fixtures)
+            expected_pts = 0.0
 
-            # Project over horizon weeks
-            return base_score * horizon_weeks
+            # NEW: Use FixtureAnalyzer for multi-GW fixture analysis if available
+            if self.fixture_analyzer and self.current_gw:
+                try:
+                    # Get next N gameweek fixtures for this player
+                    fixtures = self.fixture_analyzer.get_next_n_fixtures(
+                        player, self.current_gw, horizon=horizon_weeks
+                    )
+
+                    # Calculate fixture-adjusted expected points
+                    expected_pts = self.fixture_analyzer.get_fixture_quality_adjustment(
+                        fixtures, base_score
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Error using FixtureAnalyzer for player {player.get('player_name', 'Unknown')}: {e}. "
+                        f"Falling back to single-GW fixture difficulty."
+                    )
+                    # Fall through to fallback logic
+                    expected_pts = 0.0
+
+            # FALLBACK: Use current fixture difficulty only (original behavior)
+            if expected_pts == 0.0:
+                # Note: Using fixture_difficulty (current GW) instead of removed fixture_diff_next5
+                if "fixture_difficulty" in player:
+                    fixture_factor = (5 - player["fixture_difficulty"]) / 5
+                    base_score *= 1 + fixture_factor * 0.2
+
+                # Project over horizon weeks
+                expected_pts = base_score * horizon_weeks
+
+            # CRITICAL: Apply lineup weighting
+            # Starting XI players get 1.0x weight, bench gets 0.15x weight
+            # This ensures transfers prioritize starting XI over bench upgrades
+            lineup_weight = calculate_lineup_weight(player, current_team)
+            weighted_expected_pts = expected_pts * lineup_weight
+
+            return weighted_expected_pts
 
         # Calculate transfer cost
         num_transfers = pulp.lpSum([1 - keep_vars[pid] for pid in current_team_ids])
@@ -147,6 +289,22 @@ class MILPTransferOptimizer:
         for _, player in available_players.iterrows():
             expected_pts = calculate_expected_points(player, horizon_weeks)
             team_score += buy_vars[player["player_id"]] * expected_pts
+
+        # LAYER 2: Calculate unavailability penalty
+        # Apply heavy penalty (-50 points) for keeping suspended/injured/unavailable players
+        # This forces the optimizer to prioritize transferring out unavailable players
+        unavailable_penalty = 0
+        for _, player in current_team.iterrows():
+            status = player.get("status")
+            is_available = player.get("is_available", 1)
+
+            # Penalize keeping players who are: suspended ('s'), injured ('i'), or unavailable ('u')
+            if status in ['s', 'i', 'u'] or is_available == 0:
+                unavailable_penalty += keep_vars[player["player_id"]] * 50
+                logger.info(
+                    f"Unavailable player detected: {player.get('player_name', 'Unknown')} "
+                    f"(status={status}, available={is_available}) - applying 50pt penalty if kept"
+                )
 
         # Constraints
 
@@ -176,11 +334,12 @@ class MILPTransferOptimizer:
         # Calculate money left in bank after transfers for penalty
         money_left_in_bank = budget + money_out - money_in
 
-        # Set objective (maximize points - transfer cost - penalty for unspent money)
+        # Set objective (maximize points - transfer cost - penalty for unspent money - unavailability penalty)
         # Moderate penalty (0.5 points per £1M unspent) strongly encourages spending when it improves squad
         # This means leaving £5.5m unspent costs 2.75 points - enough to drive better decisions
+        # CRITICAL: unavailable_penalty ensures suspended/injured players are prioritized for transfer
         unspent_penalty = money_left_in_bank * 0.5
-        prob += team_score - transfer_cost - unspent_penalty, "Total_Expected_Points"
+        prob += team_score - transfer_cost - unspent_penalty - unavailable_penalty, "Total_Expected_Points"
 
         # Apply budget constraint
         prob += money_in <= money_out + budget, "Budget_Constraint"
@@ -223,6 +382,48 @@ class MILPTransferOptimizer:
         status = prob.solve(solver)
 
         if status != pulp.LpStatusOptimal:
+            # DIAGNOSTIC: Log detailed information about optimization failure
+            logger.error(
+                f"MILP transfer optimization failed with status: {pulp.LpStatus[status]}\n"
+                f"Optimization context:\n"
+                f"  Current team: {len(current_team)} players (value: £{current_team['price'].sum():.1f}m)\n"
+                f"  Available pool: {len(available_players)} eligible players\n"
+                f"  Budget: £{budget:.1f}m (max possible budget: £{max_available_budget:.1f}m)\n"
+                f"  Free transfers: {free_transfers}, Max transfers: {max_transfers}\n"
+                f"  Horizon: {horizon_weeks} weeks\n"
+                f"\n"
+                f"Constraint validation:"
+            )
+
+            # Log position constraints
+            for position, required_count in positions.items():
+                current_pos_count = len(current_team[current_team["position"] == position])
+                available_pos_count = len(available_players[available_players["position"] == position])
+                logger.error(
+                    f"  • {position}: current={current_pos_count}, available={available_pos_count}, "
+                    f"required={required_count}"
+                )
+
+            # Log team distribution
+            team_counts = current_team.groupby("team").size()
+            logger.error(f"  • Current team distribution: {team_counts.to_dict()}")
+
+            # Common failure reasons
+            logger.error(
+                f"\n"
+                f"Common failure reasons:\n"
+                f"  1. Insufficient players in specific positions (check position counts above)\n"
+                f"  2. Budget too low to make required transfers\n"
+                f"  3. Too many players from same team (max 3 per team rule)\n"
+                f"  4. Transfer limit too restrictive\n"
+                f"\n"
+                f"💡 Solutions:\n"
+                f"  • Run 'fetch-data' to refresh player database\n"
+                f"  • Check if early in season (low minutes = few eligible players)\n"
+                f"  • Verify team composition meets FPL rules\n"
+                f"  • Consider increasing budget or transfer limit"
+            )
+
             return MILPTransferResult(
                 transfers_out=[],
                 transfers_in=[],
@@ -232,13 +433,59 @@ class MILPTransferOptimizer:
                 optimization_status=f"Failed: {pulp.LpStatus[status]}",
             )
 
+        # LAYER 3: Helper function for transfer urgency calculation
+        def calculate_transfer_urgency(player):
+            """
+            Calculate urgency level for transferring out a player
+
+            Urgency levels:
+            1 = URGENT: Suspended/injured/unavailable players (score 0 pts)
+            2 = HIGH: Poor fixtures + bench player (wasted squad slot)
+            3 = MEDIUM: Poor form or expensive bench player
+            4 = LOW: Optional upgrades only
+
+            Args:
+                player: Player dict/Series to evaluate
+
+            Returns:
+                int: Urgency level (1-4, lower = more urgent)
+            """
+            # URGENT: Player cannot play (suspended/injured/unavailable)
+            status = player.get("status")
+            is_available = player.get("is_available", 1)
+            if status in ['s', 'i', 'u'] or is_available == 0:
+                return 1
+
+            # Calculate if player is on bench (using same logic as calculate_lineup_weight)
+            lineup_weight = calculate_lineup_weight(player, current_team)
+            is_benched = (lineup_weight < 1.0)
+
+            # HIGH: Bench player with poor fixtures
+            if is_benched:
+                fixture_diff = player.get("fixture_difficulty", 3)
+                if fixture_diff >= 4:  # Hard fixtures
+                    return 2
+
+            # MEDIUM: Poor form (< 3.0) or expensive bench player
+            form = player.get("form", 0)
+            price = player.get("price", 0)
+            if form < 3.0 or (is_benched and price > 6.0):
+                return 3
+
+            # LOW: Everything else (optional upgrades)
+            return 4
+
         # Extract results
         transfers_out = []
         transfers_in = []
 
         # Find sold players
+        logger.info(f"MILP selected {sum(1 for _, p in current_team.iterrows() if keep_vars[p['player_id']].varValue == 0)} players to transfer out")
         for _, player in current_team.iterrows():
-            if keep_vars[player["player_id"]].varValue == 0:
+            keep_value = keep_vars[player["player_id"]].varValue
+            if keep_value == 0:
+                urgency = calculate_transfer_urgency(player)
+                logger.info(f"  Transfer OUT: {player['player_name']} (urgency={urgency}, status={player.get('status')}, available={player.get('is_available', 1)})")
                 transfers_out.append(
                     {
                         "id": player["player_id"],
@@ -247,8 +494,14 @@ class MILPTransferOptimizer:
                         "position": player["position"],
                         "price": player["price"],
                         "score": player["model_score"],
+                        "urgency": urgency,  # Add urgency for sorting
+                        "status": player.get("status"),  # Track status for debugging
                     }
                 )
+            else:
+                # Log kept players for debugging
+                if player.get("is_available", 1) == 0 or player.get("status") in ['s', 'i', 'u']:
+                    logger.warning(f"  KEEPING unavailable player: {player['player_name']} (status={player.get('status')}, available={player.get('is_available', 1)})")
 
         # Find bought players
         for _, player in available_players.iterrows():
@@ -290,76 +543,107 @@ class MILPTransferOptimizer:
         # Find the best pairing that maximizes individual transfer affordability
 
         def find_best_pairing(outs, ins, budget):
-            """Find optimal pairing of transfers that are individually affordable"""
+            """Find optimal pairing of transfers that are individually affordable and position-compliant"""
             from itertools import permutations
 
-            # If we have different numbers of ins and outs, trim to the minimum
-            min_count = min(len(outs), len(ins))
-            if min_count == 0:
-                return [], []
+            # LAYER 3: Sort transfers_out by urgency (1=urgent first, 4=low priority last)
+            # Then by price descending (sell expensive first to free budget)
+            # This ensures suspended/injured players are in Transfer 1, not Transfer 2+
+            outs = sorted(outs, key=lambda p: (p.get("urgency", 4), -p["price"]))
 
-            # For small numbers of transfers, try all permutations
-            if min_count <= 3:
-                best_score = -float('inf')
-                best_out_order = []
-                best_in_order = []
+            # Group transfers by position to ensure position matching
+            position_groups_out = {}
+            position_groups_in = {}
 
-                # Try all permutations of incoming players
-                for in_perm in permutations(range(len(ins[:min_count]))):
-                    valid = True
-                    running_budget = budget
-                    total_score = 0
+            for player in outs:
+                pos = player["position"]
+                if pos not in position_groups_out:
+                    position_groups_out[pos] = []
+                position_groups_out[pos].append(player)
 
-                    # Check if this permutation creates affordable transfers
-                    for i in range(min_count):
-                        out_idx = i
-                        in_idx = in_perm[i]
-
-                        # Check affordability: bank + sale >= purchase
-                        if running_budget + outs[out_idx]["price"] >= ins[in_idx]["price"]:
-                            # Update running budget
-                            running_budget = running_budget + outs[out_idx]["price"] - ins[in_idx]["price"]
-                            # Add score gain
-                            total_score += ins[in_idx]["score"] - outs[out_idx]["score"]
-                        else:
-                            valid = False
-                            break
-
-                    # If valid and better than current best, update
-                    if valid and total_score > best_score:
-                        best_score = total_score
-                        best_out_order = list(range(min_count))
-                        best_in_order = list(in_perm)
-
-                # Return the best pairing found
-                if best_out_order:
-                    return ([outs[i] for i in best_out_order],
-                            [ins[i] for i in best_in_order])
-
-            # For larger numbers, use a greedy approach
-            # Pair transfers to maximize affordability
-            sorted_out = sorted(outs, key=lambda p: p["price"], reverse=True)  # Sell expensive first
-            sorted_in = sorted(ins, key=lambda p: p["score"], reverse=True)   # Buy best players first
+            for player in ins:
+                pos = player["position"]
+                if pos not in position_groups_in:
+                    position_groups_in[pos] = []
+                position_groups_in[pos].append(player)
 
             paired_out = []
             paired_in = []
-            used_in = set()
             running_budget = budget
 
-            for out_player in sorted_out:
-                # Find best affordable incoming player not yet used
-                for i, in_player in enumerate(sorted_in):
-                    if i not in used_in and running_budget + out_player["price"] >= in_player["price"]:
-                        paired_out.append(out_player)
-                        paired_in.append(in_player)
-                        used_in.add(i)
-                        running_budget = running_budget + out_player["price"] - in_player["price"]
-                        break
+            # Process positions in fixed order to allow budget flow across positions
+            # FWD first (usually expensive, freeing budget), then MID, DEF, GK
+            for position in ["FWD", "MID", "DEF", "GK"]:
+                if position not in position_groups_out or position not in position_groups_in:
+                    if position in position_groups_out:
+                        logger.warning(f"Position {position}: {len(position_groups_out[position])} players to transfer OUT, but NO replacement players available")
+                    continue
 
+                outs_pos = position_groups_out[position]
+                ins_pos = position_groups_in[position]
+                logger.info(f"Position {position}: Pairing {len(outs_pos)} OUT with {len(ins_pos)} IN (running budget: £{running_budget:.1f}m)")
+
+                # Sort for optimal pairing within position
+                # CRITICAL: Sort by urgency first, then price (same as global sort)
+                outs_pos = sorted(outs_pos, key=lambda p: (p.get("urgency", 4), -p["price"]))
+                ins_pos = sorted(ins_pos, key=lambda p: p["score"], reverse=True)
+
+                min_count = min(len(outs_pos), len(ins_pos))
+
+                # For small numbers, try all permutations within position
+                if min_count <= 3 and min_count > 0:
+                    best_score = -float('inf')
+                    best_out_order = []
+                    best_in_order = []
+
+                    for in_perm in permutations(range(min_count)):
+                        valid = True
+                        temp_budget = running_budget
+                        total_score = 0
+
+                        for i in range(min_count):
+                            out_idx = i
+                            in_idx = in_perm[i]
+
+                            if temp_budget + outs_pos[out_idx]["price"] >= ins_pos[in_idx]["price"]:
+                                temp_budget = temp_budget + outs_pos[out_idx]["price"] - ins_pos[in_idx]["price"]
+                                total_score += ins_pos[in_idx]["score"] - outs_pos[out_idx]["score"]
+                            else:
+                                valid = False
+                                break
+
+                        if valid and total_score > best_score:
+                            best_score = total_score
+                            best_out_order = list(range(min_count))
+                            best_in_order = list(in_perm)
+
+                    if best_out_order:
+                        for i in range(len(best_out_order)):
+                            out_player = outs_pos[best_out_order[i]]
+                            in_player = ins_pos[best_in_order[i]]
+                            if running_budget + out_player["price"] >= in_player["price"]:
+                                paired_out.append(out_player)
+                                paired_in.append(in_player)
+                                running_budget = running_budget + out_player["price"] - in_player["price"]
+                else:
+                    # Greedy approach for larger numbers within position
+                    for out_player in outs_pos:
+                        for in_player in ins_pos:
+                            if in_player not in paired_in and running_budget + out_player["price"] >= in_player["price"]:
+                                paired_out.append(out_player)
+                                paired_in.append(in_player)
+                                running_budget = running_budget + out_player["price"] - in_player["price"]
+                                break
+
+            # NOTE: Removed urgency re-sorting that was breaking budget affordability
+            # Transfers are kept in position-based pairing order to guarantee affordability
+            # Urgency info is preserved in the "urgency" field for display/filtering
             return paired_out, paired_in
 
         # Find best pairing
+        logger.info(f"Pairing {len(transfers_out)} transfers OUT with {len(transfers_in)} transfers IN (budget: £{budget}m)")
         sorted_transfers_out, sorted_transfers_in = find_best_pairing(transfers_out, transfers_in, budget)
+        logger.info(f"Successfully paired {len(sorted_transfers_out)} transfers")
 
         # If no transfers are affordable individually, return empty result
         if not sorted_transfers_out:
@@ -414,7 +698,20 @@ class MILPCaptainSelector:
         team_data = team_data[team_data["position"] != "GK"]
 
         if team_data.empty:
-            return {"error": "No valid captain options"}
+            return {
+                "error": "No valid captain options",
+                "reason": "All available players are goalkeepers or have been filtered out",
+                "available_players": len(self.data[self.data["player_id"].isin(team_ids)]),
+                "suggestion": "Ensure your team has at least 2 outfield players with complete data in the database"
+            }
+
+        if len(team_data) < 2:
+            return {
+                "error": "Insufficient players for captain selection",
+                "available": len(team_data),
+                "required": 2,
+                "suggestion": "Run 'uv run python fpl.py fetch-data' to populate team data"
+            }
 
         # Create optimization problem
         prob = pulp.LpProblem("Captain_Selection", pulp.LpMaximize)
@@ -433,8 +730,9 @@ class MILPCaptainSelector:
 
         # Use centralized captain scoring function for consistency
         def get_captain_score(player):
-            """Wrapper to use centralized captain scoring"""
-            return calculate_captain_score(player, consider_effective_ownership)
+            """Wrapper to use centralized captain scoring - returns expected captain points"""
+            result = calculate_captain_selection_score(player, consider_effective_ownership)
+            return result['expected_captain_points']  # Use actual expected FPL points when captained
 
         # Objective: Maximize expected captain returns
         total_score = pulp.lpSum(
@@ -646,7 +944,11 @@ class MILPChipAdvisor:
         # Find best captain option
         non_gk = team_data[team_data["position"] != "GK"]
         if non_gk.empty:
-            return {"use": False, "reason": "No valid captain options"}
+            return {
+                "use": False,
+                "reason": "No valid captain options - all players are goalkeepers or filtered out",
+                "suggestion": "Run 'fetch-data' to populate complete team data"
+            }
 
         best_player = non_gk.nlargest(1, "model_score").iloc[0]
 

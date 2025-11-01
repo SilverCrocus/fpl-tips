@@ -71,11 +71,20 @@ class TeamOptimizer:
             return pd.DataFrame()
 
         # Filter out unavailable players (injured/suspended)
+        # First, explicit status check (defense-in-depth)
+        if "status" in data.columns:
+            initial_count = len(data)
+            data = data[~data["status"].isin(['s', 'i', 'u'])]
+            filtered_by_status = initial_count - len(data)
+            if filtered_by_status > 0:
+                print(f"Filtered out {filtered_by_status} players by status (suspended/injured/unavailable)")
+
+        # Then, availability flag check (catches doubtful players with low chance)
         if "is_available" in data.columns:
             available_count = len(data)
             data = data[data["is_available"] == 1]
             if available_count > len(data):
-                print(f"Filtered out {available_count - len(data)} unavailable players")
+                print(f"Filtered out {available_count - len(data)} additional players by availability flag")
 
         # Score players using the existing system
         scored = self.scorer.score_all_players(data)
@@ -227,9 +236,10 @@ class TeamOptimizer:
                 df["model_score"] = df["model_score"] * (1 + fixture_factor * 0.2)
 
         elif strategy == "long_term":
-            # Focus on consistency and upcoming fixtures
-            if "fixture_diff_next5" in df.columns:
-                fixture_factor = (6 - df["fixture_diff_next5"]) / 5
+            # Focus on consistency and current fixtures
+            # Note: Using fixture_difficulty (current GW) instead of removed fixture_diff_next5
+            if "fixture_difficulty" in df.columns:
+                fixture_factor = (6 - df["fixture_difficulty"]) / 5
                 df["model_score"] = df["model_score"] * (1 + fixture_factor * 0.15)
 
         # Ensure premium players aren't undervalued

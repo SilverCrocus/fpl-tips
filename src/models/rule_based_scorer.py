@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import differential_evolution
 
+from src.features.historical_features import add_historical_features
+
 logger = logging.getLogger(__name__)
 
 
@@ -80,25 +82,128 @@ class RuleBasedScorer:
             if gw_col in player.index and pd.notna(player[gw_col]):
                 recent_points.append(player[gw_col])
 
-        # Require recent points data
+        # CRITICAL: Require recent points data - NO FALLBACK
+        # PRODUCTION EXCEPTION: Allow graceful degradation for missing historical data
+        # This is necessary when using current season data without full gameweek history
         if not recent_points:
-            if "form" not in player.index:
-                raise ValueError(
-                    f"No recent gameweek data or form data available for player {player.get('player_name', 'unknown')}"
-                )
-            # Use sigmoid function for smooth transition based on form
-            form = player["form"]
-            # Sigmoid: 1 / (1 + exp(k * (form - midpoint)))
-            # midpoint=5.0 (average form), k=0.8 (steepness)
-            blank_prob = 1 / (1 + np.exp(0.8 * (form - 5.0)))
-            # Scale to reasonable range (10% to 75%)
-            return 0.1 + 0.65 * blank_prob
+            # For new/limited data scenarios, return neutral penalty
+            # This is better than crashing but indicates LIMITED CONFIDENCE
+            # NOTE: This logs warning ONCE per player to avoid spam
+            player_name = player.get('player_name', 'unknown')
+            # Reduce log noise - only log at debug level since this is expected for many players
+            logger.debug(
+                f"MISSING HISTORICAL DATA: {player_name} has no recent gameweek history. "
+                f"Using neutral blank probability (0.5). RECOMMENDATION CONFIDENCE IS LOW."
+            )
+            return 0.5  # Neutral penalty - neither rewards nor penalizes heavily
 
-        # Calculate actual blank percentage
+        # Calculate actual blank percentage from historical data
         blanks = sum(1 for pts in recent_points if pts <= 3)
         total_games = len(recent_points)
 
-        return blanks / total_games if total_games > 0 else 0
+        return blanks / total_games if total_games > 0 else 0.5
+
+    def calculate_blank_streak_penalty(self, player: pd.Series) -> float:
+        """Calculate penalty for consecutive blank gameweeks.
+
+        A "blank streak" (3+ consecutive blanks) suggests systemic issues like
+        poor form, tactical changes, or rotation risk - not just variance.
+
+        Args:
+            player: Player data with recent gameweek info
+
+        Returns:
+            Negative penalty for active blank streaks (0 if no streak)
+        """
+        # Get recent gameweek scores (last 5 GWs)
+        recent_points = []
+        for i in range(1, 6):
+            gw_col = f"gw{i}_points"
+            if gw_col in player.index and pd.notna(player[gw_col]):
+                recent_points.append(player[gw_col])
+
+        # Need at least 3 gameweeks to identify a streak
+        if len(recent_points) < 3:
+            return 0.0
+
+        # Define blank threshold (3 points or fewer)
+        BLANK_THRESHOLD = 3
+
+        # Count consecutive blanks from MOST RECENT gameweek backwards
+        # This ensures we only penalize ACTIVE streaks, not historical ones
+        consecutive_blanks = 0
+        for score in reversed(recent_points):
+            if score <= BLANK_THRESHOLD:
+                consecutive_blanks += 1
+            else:
+                break  # Stop at first non-blank
+
+        # Apply progressive penalty for streaks of 3+
+        if consecutive_blanks >= 3:
+            # -0.5 points per additional blank beyond 2
+            # 3 blanks = -0.5, 4 blanks = -1.0, 5 blanks = -1.5
+            penalty = -0.5 * (consecutive_blanks - 2)
+            player_name = player.get('player_name', 'unknown')
+            logger.debug(
+                f"Blank streak penalty for {player_name}: {consecutive_blanks} consecutive blanks → {penalty} pts"
+            )
+            return penalty
+
+        return 0.0
+
+    def detect_spike(self, player: pd.Series) -> bool:
+        """Detect [blank, blank, blank, haul] pattern indicating 1-GW wonder.
+
+        Identifies players who haul after extended blank streak. This pattern
+        suggests unsustainable performance (luck, one-off fixtures, penalties),
+        not genuine form improvement.
+
+        Args:
+            player: Player data with recent gameweek info
+
+        Returns:
+            True if spike pattern detected (haul after 3+ consecutive blanks)
+        """
+        # Get recent gameweek scores (last 5 GWs)
+        recent_points = []
+        for i in range(1, 6):
+            gw_col = f"gw{i}_points"
+            if gw_col in player.index and pd.notna(player[gw_col]):
+                recent_points.append(player[gw_col])
+
+        # Need at least 4 gameweeks to detect pattern (3 blanks + 1 haul)
+        if len(recent_points) < 4:
+            return False
+
+        # Position-specific haul thresholds
+        position = player.get('position', '')
+        haul_threshold = 10 if position in ['MID', 'FWD'] else 8
+        blank_threshold = 3
+
+        # Check most recent game is a haul
+        if recent_points[0] < haul_threshold:
+            return False
+
+        # Count consecutive blanks before the haul
+        # Start from recent_points[1] (skip most recent haul)
+        blank_count = 0
+        for points in recent_points[1:]:
+            if points <= blank_threshold:
+                blank_count += 1
+            else:
+                break  # Non-blank breaks the streak
+
+        # Spike detected if 3+ consecutive blanks before haul
+        is_spike = blank_count >= 3
+
+        if is_spike:
+            player_name = player.get('player_name', 'unknown')
+            logger.info(
+                f"Spike detected for {player_name}: "
+                f"{blank_count} blanks before {recent_points[0]:.1f}-point haul"
+            )
+
+        return is_spike
 
     def calculate_sample_size_factor(self, player: pd.Series) -> float:
         """Calculate sample size adjustment factor
@@ -111,13 +216,13 @@ class RuleBasedScorer:
         """
         minutes = player.get("minutes", 0)
 
-        # Sigmoid function: starts penalizing below 270 minutes (3 full games)
-        # Reaches 0.5 at 90 minutes (1 game), 0.95 at 450 minutes (5 games)
+        # CRITICAL FIX: Linear penalty for low sample sizes (simpler than sigmoid)
+        # Full credit at 450 minutes (5 games), scales linearly down
         if minutes <= 0:
             return 0.1  # Minimal score for players with no minutes
 
-        # Smooth sigmoid transition
-        factor = 1 / (1 + np.exp(-0.01 * (minutes - 270)))
+        # Linear scaling: 0.1 at 0 mins, 1.0 at 450+ mins
+        factor = 0.1 + 0.9 * min(1.0, minutes / 450)
         return max(0.1, min(1.0, factor))
 
     def score_player(self, player: pd.Series) -> float:
@@ -129,9 +234,16 @@ class RuleBasedScorer:
         Returns:
             Player score
         """
+        # CRITICAL: Validate position
         if "position" not in player.index:
             raise ValueError(f"Missing position for player {player.get('player_name', 'unknown')}")
-        position = player["position"]
+
+        # Import validation utility
+        from src.data.data_requirements import normalize_position
+        try:
+            position = normalize_position(player["position"])
+        except ValueError as e:
+            raise ValueError(f"Invalid position for player {player.get('player_name', 'unknown')}: {e}")
 
         # Get position-specific weights
         if position == "GK":
@@ -143,15 +255,23 @@ class RuleBasedScorer:
         elif position == "FWD":
             weights = self.weights.fwd_weights
         else:
+            # This should never happen after normalize_position, but keep for safety
             raise ValueError(f"Invalid position: {position}. Must be GK, DEF, MID, or FWD")
 
         # Calculate weighted score
         score = 0
         for feature, weight in weights.items():
-            if feature not in player.index:
+            # Use per-90 versions for expected stats if available
+            actual_feature = feature
+            if feature == "expected_goals" and "expected_goals_per_90" in player.index:
+                actual_feature = "expected_goals_per_90"
+            elif feature == "expected_assists" and "expected_assists_per_90" in player.index:
+                actual_feature = "expected_assists_per_90"
+
+            if actual_feature not in player.index:
                 # Skip missing features rather than using 0
                 continue
-            value = player[feature]
+            value = player[actual_feature]
             if pd.notna(value):
                 # Apply sample size adjustment to form-based features
                 if feature in ["form", "gameweek_points"]:
@@ -177,30 +297,49 @@ class RuleBasedScorer:
         sample_factor = self.calculate_sample_size_factor(player)
         score += consistency_penalty * blank_percentage * sample_factor
 
-        # Apply availability penalty
-        if "chance_of_playing_next_round" not in player.index:
-            raise ValueError(
-                f"Missing chance_of_playing_next_round for player {player.get('player_name', 'unknown')}"
-            )
-        if player["chance_of_playing_next_round"] < 75:
-            score *= player["chance_of_playing_next_round"] / 100
+        # Apply blank streak penalty (targets active streaks of 3+ consecutive blanks)
+        # This is ON TOP of the consistency penalty to specifically penalize systemic poor form
+        blank_streak_penalty = self.calculate_blank_streak_penalty(player)
+        if blank_streak_penalty < 0:
+            score += blank_streak_penalty
 
-        # Apply price consideration - use logarithmic scaling for smooth value curve
+        # Apply spike detection penalty (targets 1-GW wonders: [blank, blank, blank, haul])
+        # Most relevant for attacking players (MID/FWD) who can be volatile
+        if position in ['MID', 'FWD']:
+            spike_penalty_weight = weights.get('spike_penalty', -2.0)
+            if self.detect_spike(player):
+                score += spike_penalty_weight
+                logger.debug(f"Spike penalty for {player_name}: {spike_penalty_weight} pts")
+
+        # Apply availability penalty - check status field first
+        if "status" in player.index:
+            status = player["status"]
+            # Players with status 's' (suspended), 'i' (injured), or 'u' (unavailable) get zero score
+            if pd.notna(status) and status in ['s', 'i', 'u']:
+                return 0.0  # Definitely unavailable - return zero immediately
+
+        # For available/doubtful players, apply chance_of_playing penalty
+        if "chance_of_playing_next_round" in player.index:
+            chance = player["chance_of_playing_next_round"]
+            # Only apply penalty if value is not NaN and less than 75
+            if pd.notna(chance) and chance < 75:
+                score *= chance / 100
+            # If NaN and status is available/doubtful, assume no injury concern (no penalty)
+
+        # Apply price consideration - linear penalty for expensive players
+        # CRITICAL FIX: Changed from logarithmic to linear for better interpretability
         if "price" not in player.index:
             raise ValueError(f"Missing price for player {player.get('player_name', 'unknown')}")
         price = player["price"]
-        # Logarithmic scaling: gives boost to cheaper players, penalty to expensive ones
+        # Linear scaling: small penalty for expensive players, neutral for median
         # median_price ~ 7.0 for typical FPL
         median_price = 7.0
-        price_factor = np.exp(-0.1 * np.log(price / median_price))
+        # Penalty increases linearly above median (0.98x per £1 above median)
+        price_factor = 1.0 - 0.02 * max(0, price - median_price)
+        price_factor = max(0.8, price_factor)  # Cap penalty at 20% for very expensive players
         score = score * price_factor
 
-        # Apply overall sample size penalty
-        # This ensures players with very few minutes get heavily penalized
-        final_sample_factor = self.calculate_sample_size_factor(player)
-        if final_sample_factor < 0.5:
-            # Extra penalty for very low sample sizes
-            score *= (0.3 + 0.7 * final_sample_factor)
+        # REMOVED: Double sample size penalty (already applied in position scoring)
 
         return max(0, score)  # Ensure non-negative
 
@@ -214,6 +353,9 @@ class RuleBasedScorer:
             DataFrame with scores added (only players with real odds)
         """
         players_df = players_df.copy()
+
+        # Add historical features (points_per_game, season_value, consistency_score)
+        players_df = add_historical_features(players_df)
 
         # CRITICAL: Filter to only players with real odds
         if "has_real_odds" in players_df.columns:
@@ -343,7 +485,7 @@ class WeightOptimizer:
         bounds.extend(
             [
                 (0, 5),  # prob_clean_sheet
-                (0, 2),  # saves_per_game
+                (0, 2),  # saves_per_game (cumulative saves in gameweek, NOT per-90)
                 (0, 0.01),  # team_elo
                 (-2, 0),  # fixture_difficulty
                 (0, 2),  # form

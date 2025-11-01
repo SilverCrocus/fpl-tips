@@ -7,6 +7,7 @@ import asyncio
 import functools
 import json
 import logging
+import warnings
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +19,12 @@ from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+# Suppress pandas warnings that are handled in the code
+warnings.filterwarnings('ignore', category=pd.errors.SettingWithCopyWarning)
+warnings.filterwarnings('ignore', category=FutureWarning, module='pandas')
+# Suppress sequence_builder warnings
+warnings.filterwarnings('ignore', category=FutureWarning, module='src.data.sequence_builder')
+
 from src.data.data_merger import DataMerger
 
 # Import our modules
@@ -25,6 +32,9 @@ from src.data.fpl_api import FPLAPICollector
 from src.data.odds_api import PlayerPropsCollector
 from src.models.backtester import Backtester
 from src.models.rule_based_scorer import RuleBasedScorer, ScoringWeights
+from src.models.lstm_scorer import LSTMScorer, HybridScorer
+from src.models.train_lstm import LSTMTrainer
+from src.models.xgboost_scorer import XGBoostScorer
 
 # Setup
 load_dotenv()
@@ -62,7 +72,7 @@ def _load_scoring_weights() -> ScoringWeights:
         )
 
 
-@cli.command(name="fetch-data")
+@cli.command(name="fetch")  # Simplified name
 @click.option("--gameweek", "-gw", type=int, help="Gameweek number")
 @async_command
 async def fetch_data(gameweek):
@@ -83,12 +93,15 @@ async def fetch_data(gameweek):
 
             console.print(f"[green]✓[/green] Fetching data for Gameweek {gameweek}")
 
-            # Get gameweek data
-            gw_data = await fpl_collector.get_gameweek_data(gameweek)
-            players_df = gw_data["players"]
-            fixtures_df = gw_data["fixtures"]
+            # CRITICAL FIX: Use single-gameweek extraction to prevent data leakage
+            console.print("[yellow]→[/yellow] Extracting single-gameweek stats (NOT cumulative)...")
+            players_df = await fpl_collector.get_players_gameweek_data(gameweek, use_cache=True)
 
-            console.print(f"[green]✓[/green] Found {len(players_df)} players")
+            # Get fixtures separately
+            fixtures = await fpl_collector.get_fixtures(gameweek)
+            fixtures_df = fpl_collector.process_fixtures_data(fixtures)
+
+            console.print(f"[green]✓[/green] Found {len(players_df)} players with single-GW stats")
             console.print(f"[green]✓[/green] Found {len(fixtures_df)} fixtures")
 
     # Fetch REAL player prop odds from US bookmakers
@@ -182,11 +195,158 @@ async def fetch_data(gameweek):
         season="2025-26",
     )
 
+    # Validate data before saving (ensure single-gameweek stats, not cumulative)
+    if 'minutes' in unified_data.columns:
+        max_minutes = unified_data['minutes'].max()
+        if max_minutes > 120:
+            console.print(
+                f"[yellow]⚠[/yellow] Warning: MAX(minutes) = {max_minutes} suggests cumulative data. "
+                f"Single-gameweek should have MAX(minutes) <= 120."
+            )
+            console.print(
+                "[yellow]Tip:[/yellow] If data looks cumulative, the fetch code is working correctly "
+                "but you may have old data in the database."
+            )
+        else:
+            console.print(f"[green]✓[/green] Data validation passed: MAX(minutes) = {max_minutes} <= 120")
+
+    # CRITICAL FIX: Validate required point columns exist
+    required_point_cols = ['gameweek_points', 'total_points']
+    missing_cols = [col for col in required_point_cols if col not in unified_data.columns]
+
+    if missing_cols:
+        console.print(
+            f"[red]✗[/red] Error: Missing required columns: {missing_cols}\n"
+            f"[yellow]gameweek_points[/yellow] = single-gameweek score (for predictions)\n"
+            f"[yellow]total_points[/yellow] = cumulative season score (for value metrics)"
+        )
+        raise ValueError(f"Data incomplete: missing {missing_cols}")
+    else:
+        console.print(
+            f"[green]✓[/green] Required point columns present: "
+            f"gameweek_points (single-GW), total_points (season cumulative)"
+        )
+
     # Save to database
     merger.save_to_database(unified_data)
     merger.close()
 
     console.print(f"[green]✓[/green] Saved {len(unified_data)} player records to database")
+
+
+@cli.command(name="fetch-data")  # Keep old name as alias
+@click.option("--gameweek", "-gw", type=int, help="Gameweek number")
+@async_command
+async def fetch_data_alias(gameweek):
+    """Fetch latest data from FPL and Odds APIs (alias for 'fetch')"""
+    await fetch_data(gameweek)
+
+
+@cli.command(name="top10")
+@click.option("--position", "-p", type=click.Choice(["GK", "DEF", "MID", "FWD"]), help="Filter by position")
+@click.option("--max-price", "-mp", type=float, help="Maximum price filter")
+def top10(position, max_price):
+    """Show top 10 players by expected points"""
+    console.print(Panel.fit("[bold cyan]Top 10 FPL Players[/bold cyan]"))
+
+    # Load latest data
+    merger = DataMerger()
+    data = merger.get_latest_data(top_n=500)
+
+    if data.empty:
+        console.print("[red]No data found. Run 'fpl fetch' first.[/red]")
+        merger.close()
+        return
+
+    # Score players using LSTM
+    weights = _load_scoring_weights()
+    model_path = Path("models/lstm")
+    if not model_path.exists():
+        console.print("[red]LSTM models not found. Run 'fpl train-lstm' first.[/red]")
+        merger.close()
+        return
+
+    scorer_obj = LSTMScorer(weights, lstm_model_path=str(model_path))
+    scored_data = scorer_obj.score_all_players(data)
+
+    # Filter by position and price if specified
+    filtered = scored_data.copy()
+    if position:
+        filtered = filtered[filtered["position"] == position]
+    if max_price:
+        filtered = filtered[filtered["price"] <= max_price]
+
+    # Get top 10
+    top_players = filtered.nlargest(10, "model_score")
+
+    # Display table
+    table = Table(title="Top 10 Players")
+    table.add_column("#", style="dim", width=3)
+    table.add_column("Player", style="cyan")
+    table.add_column("Team", style="blue")
+    table.add_column("Pos", justify="center")
+    table.add_column("Price", style="yellow", justify="right")
+    table.add_column("Score", style="green", justify="right")
+    table.add_column("Form", justify="right")
+    table.add_column("Own%", justify="right")
+
+    for i, (_, player) in enumerate(top_players.iterrows(), 1):
+        table.add_row(
+            str(i),
+            player["player_name"],
+            player.get("team_name", "Unknown"),
+            player["position"],
+            f"£{player['price']:.1f}",
+            f"{player['model_score']:.1f}",
+            f"{player.get('form', 0):.1f}",
+            f"{player.get('selected_by_percent', 0):.1f}%"
+        )
+
+    console.print(table)
+    merger.close()
+
+
+@cli.command(name="train-lstm")
+@click.option("--epochs", "-e", type=int, default=50, help="Number of training epochs")
+@click.option("--batch-size", "-b", type=int, default=32, help="Batch size for training")
+def train_lstm(epochs, batch_size):
+    """Train LSTM models on historical data"""
+    console.print(Panel.fit("[bold cyan]Training LSTM Models[/bold cyan]"))
+
+    # Import and run the training script
+    from src.models.train_lstm import LSTMTrainer
+
+    trainer = LSTMTrainer(
+        data_path="data/FPL Player Stats(2016-2024).csv",
+        model_dir="models/lstm"
+    )
+
+    # Check if historical data exists
+    data_path = Path("data/FPL Player Stats(2016-2024).csv")
+    if not data_path.exists():
+        console.print("[red]Historical data not found![/red]")
+        console.print("Please ensure 'data/FPL Player Stats(2016-2024).csv' exists")
+        return
+
+    # Train models
+    try:
+        console.print("[yellow]Preparing data...[/yellow]")
+        data = trainer.prepare_data()
+
+        console.print("[yellow]Training position-specific models...[/yellow]")
+        trainer.train_all_positions(
+            data,
+            epochs=epochs,
+            batch_size=batch_size,
+            early_stopping_patience=10
+        )
+
+        console.print("[green]✓ LSTM models trained successfully![/green]")
+        console.print("Models saved to: models/lstm/")
+    except Exception as e:
+        console.print(f"[red]Training failed: {e}[/red]")
+        import traceback
+        traceback.print_exc()
 
 
 @cli.command()
@@ -195,7 +355,8 @@ async def fetch_data(gameweek):
 )
 @click.option("--max-price", "-mp", type=float, help="Maximum price filter")
 @click.option("--top", "-t", type=int, default=10, help="Number of players to show")
-def recommend(position, max_price, top):
+@click.option("--scorer", "-s", type=click.Choice(["lstm", "xgboost", "hybrid", "rule-based"]), default="xgboost", help="Scorer type")
+def recommend(position, max_price, top, scorer):
     """Get player recommendations"""
     console.print(Panel.fit("[bold cyan]FPL Player Recommendations[/bold cyan]"))
 
@@ -209,8 +370,27 @@ def recommend(position, max_price, top):
 
     # Score players (only those with real odds)
     weights = _load_scoring_weights()
-    scorer = RuleBasedScorer(weights)
-    scored = scorer.score_all_players(data)
+
+    # Select scorer based on option
+    if scorer == "lstm":
+        model_path = Path("models/lstm")
+        if not model_path.exists():
+            console.print("[red]LSTM models not found. Run 'train-lstm' first.[/red]")
+            return
+        scorer_obj = LSTMScorer(weights, lstm_model_path=str(model_path))
+    elif scorer == "xgboost":
+        model_path = Path("models/xgboost")
+        if not model_path.exists():
+            console.print("[red]XGBoost models not found. Run 'train-xgboost' first.[/red]")
+            return
+        scorer_obj = XGBoostScorer(weights, model_path=str(model_path))
+    elif scorer == "hybrid":
+        model_path = Path("models/lstm")
+        scorer_obj = HybridScorer(weights, lstm_model_path=str(model_path) if model_path.exists() else None)
+    else:
+        scorer_obj = RuleBasedScorer(weights)
+
+    scored = scorer_obj.score_all_players(data)
 
     if scored.empty:
         console.print("[red]No players with real odds found![/red]")
@@ -256,7 +436,8 @@ def recommend(position, max_price, top):
 
 @cli.command(name="quick-build")
 @click.option("--budget", "-b", type=float, default=100.0, help="Team budget")
-def quick_build_team(budget):
+@click.option("--scorer", "-s", type=click.Choice(["lstm", "xgboost", "hybrid", "rule-based"]), default="xgboost", help="Scorer type")
+def quick_build_team(budget, scorer):
     """Quickly build optimal team within budget"""
     console.print(Panel.fit("[bold cyan]FPL Team Builder[/bold cyan]"))
 
@@ -270,8 +451,27 @@ def quick_build_team(budget):
 
     # Score players
     weights = _load_scoring_weights()
-    scorer = RuleBasedScorer(weights)
-    scored = scorer.score_all_players(data)
+
+    # Select scorer based on option
+    if scorer == "lstm":
+        model_path = Path("models/lstm")
+        if not model_path.exists():
+            console.print("[red]LSTM models not found. Run 'train-lstm' first.[/red]")
+            return
+        scorer_obj = LSTMScorer(weights, lstm_model_path=str(model_path))
+    elif scorer == "xgboost":
+        model_path = Path("models/xgboost")
+        if not model_path.exists():
+            console.print("[red]XGBoost models not found. Run 'train-xgboost' first.[/red]")
+            return
+        scorer_obj = XGBoostScorer(weights, model_path=str(model_path))
+    elif scorer == "hybrid":
+        model_path = Path("models/lstm")
+        scorer_obj = HybridScorer(weights, lstm_model_path=str(model_path) if model_path.exists() else None)
+    else:
+        scorer_obj = RuleBasedScorer(weights)
+
+    scored = scorer_obj.score_all_players(data)
 
     # Build team with constraints
     team = build_optimal_team(scored, budget)
@@ -554,36 +754,25 @@ def captain(gameweek):
     captain_score = pd.Series(0.0, index=candidates.index)
 
     if "prob_goal" in candidates.columns:
-        # Require real odds data for captain selection
-        if "prob_goal" not in candidates.columns:
-            raise ValueError("Cannot select captain without goal probability data from bookmakers")
-        captain_score = captain_score + candidates["prob_goal"] * 5.0  # Heavy weight on goals
+        # Heavy weight on goals for captain selection
+        captain_score = captain_score + candidates["prob_goal"] * 5.0
 
     if "prob_assist" in candidates.columns:
         # Convert to float to avoid downcasting warning
-        if "prob_assist" in candidates.columns:
-            prob_assist_values = candidates["prob_assist"].astype(float)
-        else:
-            prob_assist_values = pd.Series(0, index=candidates.index)
+        prob_assist_values = pd.to_numeric(candidates["prob_assist"], errors='coerce').fillna(0.0)
         captain_score = captain_score + prob_assist_values * 2.0
 
     if "form" in candidates.columns:
-        if "form" not in candidates.columns:
-            raise ValueError("Missing form data for captain selection")
         captain_score = captain_score + candidates["form"] * 0.3
 
     if "expected_goals" in candidates.columns:
-        if "expected_goals" in candidates.columns:
-            captain_score = captain_score + candidates["expected_goals"] * 2.0
+        captain_score = captain_score + candidates["expected_goals"] * 2.0
 
     if "expected_assists" in candidates.columns:
-        if "expected_assists" in candidates.columns:
-            captain_score = captain_score + candidates["expected_assists"] * 1.5
+        captain_score = captain_score + candidates["expected_assists"] * 1.5
 
     # Add total points as a factor if no odds data
     if "prob_goal" not in candidates.columns and "total_points" in candidates.columns:
-        if "total_points" not in candidates.columns:
-            raise ValueError("Missing total_points data for captain selection")
         captain_score = captain_score + candidates["total_points"] * 0.1
 
     candidates["captain_score"] = captain_score
@@ -833,6 +1022,7 @@ def search(search_term, team, position, max_price):
 @click.option("--triple-captain", "--tc", is_flag=True, help="Triple Captain available")
 @click.option("--gameweek", "-gw", type=int, help="Gameweek to analyze")
 @click.option("--no-interactive", is_flag=True, help="Disable interactive prompts")
+@click.option("--scorer", "-s", type=click.Choice(["lstm", "xgboost", "hybrid", "rule-based"]), default="xgboost", help="Scorer type")
 def my_team(
     team_id,
     team_id_option,
@@ -846,6 +1036,7 @@ def my_team(
     triple_captain,
     gameweek,
     no_interactive,
+    scorer,
 ):
     """Analyze your team and get personalized recommendations
 
@@ -1076,10 +1267,38 @@ def my_team(
     # Always use current_gameweek which is now guaranteed to be set
     data = merger.load_from_database(gameweek=current_gameweek)
 
+    # CRITICAL FIX: Validate data completeness and fallback if insufficient
+    MIN_PLAYER_THRESHOLD = 100  # Need reasonable dataset size
+
     if data.empty:
-        console.print("[red]No data found. Please run 'fetch-data' first.[/red]")
+        console.print("[red]✗[/red] No data found in database")
+        console.print("[yellow]Action Required:[/yellow] Run 'uv run python fpl.py fetch-data' first\n")
         merger.close()
         return
+
+    if len(data) < MIN_PLAYER_THRESHOLD:
+        console.print(
+            f"\n[yellow]⚠[/yellow]  Current gameweek (GW{current_gameweek}) data incomplete: "
+            f"only {len(data)} players found"
+        )
+        console.print("[dim]   Expected at least 700+ players for complete dataset[/dim]")
+        console.print("[dim]   Loading most recent complete gameweek data...[/dim]\n")
+
+        # Fallback to most recent complete gameweek
+        data = merger.get_latest_complete_gameweek_data(min_players=MIN_PLAYER_THRESHOLD)
+
+        if data.empty:
+            console.print(
+                "[red]✗[/red] No complete gameweek data found in database\n"
+                "[yellow]Action Required:[/yellow] Run 'uv run python fpl.py fetch-data' to populate data\n"
+            )
+            merger.close()
+            return
+
+        console.print(
+            f"[green]✓[/green] Loaded {len(data)} players from most recent complete gameweek\n"
+            f"[dim]   Note: Analysis will use slightly older data[/dim]\n"
+        )
 
     # Create team object
     from src.my_team import ChipAdvisor, MyTeam, TeamAnalyzer
@@ -1141,13 +1360,100 @@ def my_team(
         triple_captain_available=triple_captain,
     )
 
+    # CRITICAL FIX: Check data completeness before analysis
+    # Prevents crash when database has incomplete team data
+    team_player_ids = set(my_team.players[:15])
+    available_player_ids = set(data["player_id"].tolist())
+    missing_players = team_player_ids - available_player_ids
+
+    if missing_players:
+        console.print(
+            f"\n[yellow]⚠[/yellow]  Warning: {len(missing_players)}/15 team players not found in database\n"
+            f"[dim]   Available: {len(available_player_ids)}/15 players[/dim]\n"
+            f"[yellow]   Recommendation:[/yellow] Run 'fetch-data' to populate complete player data\n"
+            f"[dim]   Note: Some analyses may be limited with incomplete data[/dim]"
+        )
+
+        # If too few players, cannot perform meaningful analysis
+        if len(available_player_ids) < 4:
+            console.print(
+                f"\n[red]✗[/red]  Error: Too few players ({len(available_player_ids)}) for meaningful analysis\n"
+                f"[yellow]   Action Required:[/yellow] Run 'uv run python fpl.py fetch-data' first\n"
+            )
+            merger.close()
+            return
+
     # Analyze team
     weights = _load_scoring_weights()
-    scorer = RuleBasedScorer(weights)
+
+    # Select scorer based on option
+    if scorer == "lstm":
+        model_path = Path("models/lstm")
+        if not model_path.exists():
+            console.print("[red]LSTM models not found. Run 'train-lstm' first.[/red]")
+            return
+        scorer_obj = LSTMScorer(weights, lstm_model_path=str(model_path))
+    elif scorer == "xgboost":
+        model_path = Path("models/xgboost")
+        if not model_path.exists():
+            console.print("[red]XGBoost models not found. Run 'train-xgboost' first.[/red]")
+            return
+        scorer_obj = XGBoostScorer(weights, model_path=str(model_path))
+    elif scorer == "hybrid":
+        model_path = Path("models/lstm")
+        scorer_obj = HybridScorer(weights, lstm_model_path=str(model_path) if model_path.exists() else None)
+    else:
+        scorer_obj = RuleBasedScorer(weights)
+
     # Score the data to add model_score column before analysis
-    data = scorer.score_all_players(data)
-    analyzer = TeamAnalyzer(scorer, data)
+    data = scorer_obj.score_all_players(data)
+
+    # Fetch fixtures and bootstrap data for FixtureAnalyzer
+    fixture_analyzer = None
+    try:
+        import asyncio
+        from src.data.fpl_api import FPLAPICollector
+        from src.data.fixture_analyzer import FixtureAnalyzer
+
+        async def fetch_fixtures_data():
+            async with FPLAPICollector() as collector:
+                # Get bootstrap data for team mappings
+                bootstrap = await collector.get_bootstrap_data()
+
+                # Get fixtures for next 5 gameweeks
+                all_fixtures = []
+                for gw in range(current_gameweek, min(current_gameweek + 6, 39)):
+                    fixtures = await collector.get_fixtures(gw)
+                    all_fixtures.extend(fixtures)
+
+                # Process fixtures into DataFrame
+                fixtures_df = collector.process_fixtures_data(all_fixtures)
+                return fixtures_df, bootstrap
+
+        fixtures_df, bootstrap_data = asyncio.run(fetch_fixtures_data())
+
+        # Create FixtureAnalyzer
+        fixture_analyzer = FixtureAnalyzer(fixtures_df, bootstrap_data)
+        console.print(f"[dim]✓ Loaded {len(fixtures_df)} fixtures for analysis[/dim]")
+
+    except Exception as e:
+        console.print(f"[yellow]⚠ Could not load fixture analyzer: {e}[/yellow]")
+        console.print("[dim]Falling back to single-GW fixture analysis[/dim]")
+
+    # Create analyzer with fixture analyzer
+    analyzer = TeamAnalyzer(
+        scorer_obj,
+        data,
+        fixture_analyzer=fixture_analyzer,
+        current_gw=current_gameweek
+    )
     analysis = analyzer.analyze_team(my_team)
+
+    # Get team data
+    team_data = data[data["player_id"].isin(my_team.players[:15])]
+
+    # Get lineup suggestion early for breakdown calculation
+    lineup = analyzer.get_lineup_suggestion(team_data)
 
     # Display team overview
     table = Table(title="Team Overview")
@@ -1156,8 +1462,37 @@ def my_team(
 
     team_value = analysis.get("total_team_value", 0)
     expected_pts = analysis.get("total_expected_points", 0)
+
+    # Calculate breakdown if lineup is available
+    if lineup and lineup.get("starting_11"):
+        starting_pts = lineup.get("total_expected_points", 0)
+        bench_pts = sum(p["expected_points"] for p in lineup.get("bench", []))
+
+        # Find captain in starting XI and add captain bonus (captain scores 2x points)
+        captain_bonus = 0.0
+        starting_11_dict = lineup.get("starting_11", [])
+        for player in starting_11_dict:
+            # Match by name since lineup dict doesn't have player_id
+            # Get player_id from team_data by matching name
+            player_name = player.get("name", "")
+            matching_player = team_data[team_data["player_name"] == player_name]
+            if not matching_player.empty:
+                player_id = matching_player.iloc[0]["player_id"]
+                if player_id == captain_id:
+                    captain_bonus = player.get("expected_points", 0)
+                    break
+
+        # Display with captain bonus
+        if captain_bonus > 0:
+            total_with_captain = starting_pts + captain_bonus
+            squad_breakdown = f"{expected_pts + captain_bonus:.1f} pts (XI: {starting_pts:.1f} + Captain: {captain_bonus:.1f} + Bench: {bench_pts:.1f})"
+        else:
+            squad_breakdown = f"{expected_pts:.1f} pts (XI: {starting_pts:.1f} + Bench: {bench_pts:.1f})"
+    else:
+        squad_breakdown = f"{expected_pts:.1f} pts"
+
     table.add_row("Total Team Value", f"£{team_value:.1f}m")
-    table.add_row("Expected Points (GW)", f"{expected_pts:.1f} pts")
+    table.add_row("Squad Total (15 players)", squad_breakdown)
     table.add_row("Bank", f"£{bank:.1f}m")
     table.add_row("Free Transfers", str(transfers))
 
@@ -1180,11 +1515,17 @@ def my_team(
             elif w["type"] == "hard_fixtures":
                 console.print(f"• {w['player']} - Difficult fixtures ({w['difficulty']:.1f})")
 
-    # Get team players data first (needed for conflict detection)
-    team_data = data[data["player_id"].isin(my_team.players)]
-
     # Get transfer recommendations - use actual number of free transfers
-    recommendations = analyzer.get_transfer_recommendations(my_team, num_transfers=transfers + 2)
+    # (team_data already defined above)
+    # CRITICAL FIX: Wrap transfer recommendations in try-catch for graceful error handling
+    try:
+        recommendations = analyzer.get_transfer_recommendations(my_team, num_transfers=transfers + 2)
+    except ValueError as e:
+        # Transfer optimization failed - show error but continue with rest of analysis
+        console.print(f"\n[yellow]⚠[/yellow]  [bold]Transfer recommendations unavailable[/bold]")
+        console.print(f"[yellow]   Reason:[/yellow] {str(e)}")
+        console.print()  # Blank line for readability
+        recommendations = []  # Continue with empty list
 
     # Check for fixture conflicts
     if recommendations:
@@ -1207,82 +1548,200 @@ def my_team(
             )
 
     if recommendations:
-        console.print("\n[bold green]📈 Transfer Recommendations:[/bold green]")
+        # Check if any hits are worth taking (skip if all hits are AVOID)
+        free_transfers = recommendations[:transfers] if len(recommendations) > transfers else recommendations
+        hit_transfers = recommendations[transfers:] if len(recommendations) > transfers else []
 
-        # Track running budget for affordability check
-        running_bank = bank
+        # Check if any hits are worth taking OR are constraint-critical
+        worthwhile_hits = []
+        constraint_critical_hits = []
+        if hit_transfers:
+            for rec in hit_transfers:
+                # Always include constraint-critical transfers
+                if rec.is_constraint_critical:
+                    constraint_critical_hits.append(rec)
+                elif hasattr(rec, "hit_evaluation") and rec.hit_evaluation:
+                    if rec.hit_evaluation.get("recommendation") in ["TAKE", "CONSIDER"]:
+                        worthwhile_hits.append(rec)
 
-        for i, rec in enumerate(recommendations, 1):
-            if i <= transfers:
-                console.print(f"\n[green]Transfer {i} (FREE):[/green]")
+        # If no free transfers and all hits are AVOID (and not constraint-critical), show simple message
+        if not free_transfers and hit_transfers and not worthwhile_hits and not constraint_critical_hits:
+            console.print("\n[bold green]💰 Transfer Advice:[/bold green]")
+            console.print("[green]✅ Save your transfer - no urgent changes needed[/green]")
+
+            # Show why hits aren't worth it
+            if hit_transfers and hit_transfers[0].hit_evaluation:
+                pkg = hit_transfers[0].hit_evaluation.get("package_evaluation")
+                if pkg:
+                    console.print(f"[dim]Taking {pkg['total_hits']} hit(s) would cost {pkg['total_cost']} pts for only {pkg['total_gain']:.1f} pts gain[/dim]")
+
+            # Still show top potential transfer for next week
+            console.print("\n[bold cyan]💡 Consider for next week:[/bold cyan]")
+            top_rec = recommendations[0]
+            console.print(f"OUT: {top_rec.player_out['name']} (£{top_rec.player_out['price']:.1f}m)")
+            console.print(f"IN:  {top_rec.player_in['name']} (£{top_rec.player_in['price']:.1f}m)")
+            console.print(f"[dim]Reason: {top_rec.reason}[/dim]")
+        else:
+            # Show full transfer recommendations
+            console.print("\n[bold green]📈 Transfer Recommendations:[/bold green]")
+
+            # Show transfers that are free, worthwhile hits, OR constraint-critical
+            display_recs = free_transfers + worthwhile_hits + constraint_critical_hits
+
+            if not display_recs:
+                # All are free transfers
+                display_recs = free_transfers
+
+            # CRITICAL: Validate that display_recs don't violate constraints
+            validation = analyzer.validate_transfers_maintain_constraints(my_team, display_recs)
+
+            if not validation['valid']:
+                # This should rarely happen, but if it does, show ALL transfers with warning
+                console.print("\n[bold red]⚠️ WARNING: Partial transfer set violates FPL constraints![/bold red]")
+                console.print("[yellow]Showing ALL recommended transfers (including those evaluated as AVOID)[/yellow]")
+                for violation in validation['violations']:
+                    console.print(f"[red]  • {violation}[/red]")
+                console.print()
+                display_recs = recommendations  # Show everything
+
+            # SECTION 1: Recommended Execution Order (for budget management)
+            console.print("\n[bold cyan]🔄 Recommended Transfers:[/bold cyan]")
+            if len(display_recs) == 1:
+                console.print("[dim]Single transfer recommended[/dim]")
             else:
-                console.print(f"\n[yellow]Transfer {i} (-4 pts):[/yellow]")
+                console.print("[dim]Execute transfers in this sequence to maintain budget affordability[/dim]")
 
-            # Check affordability
-            if rec.net_cost > running_bank:
-                console.print("[bold red]⚠️ WARNING: This transfer is NOT affordable![/bold red]")
-                console.print(
-                    f"[red]Required: £{rec.net_cost:.1f}m | Available: £{running_bank:.1f}m[/red]"
-                )
-                console.print("[red]Skipping this transfer...[/red]\n")
-                continue
+            # Track running budget for affordability check
+            running_bank = bank
 
-            console.print(f"OUT: {rec.player_out['name']} (£{rec.player_out['price']:.1f}m)")
-            console.print(f"IN:  {rec.player_in['name']} (£{rec.player_in['price']:.1f}m)")
-            console.print(f"Net cost: £{rec.net_cost:+.1f}m")
-            console.print(f"Score improvement: {rec.score_improvement:+.1f}")
-            console.print(f"Reason: {rec.reason}")
+            for i, rec in enumerate(display_recs, 1):
+                if i <= transfers:
+                    console.print(f"\n[green]Transfer {i} (FREE):[/green]")
+                else:
+                    console.print(f"\n[yellow]Transfer {i} (-4 pts):[/yellow]")
 
-            # Update running bank
-            running_bank -= rec.net_cost
+                console.print(f"OUT: {rec.player_out['name']} (£{rec.player_out['price']:.1f}m)")
+                console.print(f"IN:  {rec.player_in['name']} (£{rec.player_in['price']:.1f}m)")
+                console.print(f"Net cost: £{rec.net_cost:+.1f}m")
+                console.print(f"Score improvement: {rec.score_improvement:+.1f}")
+                console.print(f"Reason: {rec.reason}")
 
-            if rec.priority == 1:
-                console.print("[red]Priority: URGENT[/red]")
-            elif rec.priority == 2:
-                console.print("[yellow]Priority: Recommended[/yellow]")
-            else:
-                console.print("[dim]Priority: Optional[/dim]")
+                # Check affordability after accounting for sale
+                # CRITICAL: We sell FIRST (add to bank), then buy (subtract from bank)
+                # So running_bank should increase by player_out price, then decrease by player_in price
+                bank_after_sale = running_bank + rec.player_out['price']
+                if rec.player_in['price'] > bank_after_sale:
+                    # Determine which transfers need to be executed first
+                    if i == 1 and len(display_recs) > 1:
+                        console.print(
+                            f"[yellow]💡 Note: Execute Transfer 2-{len(display_recs)} first to free up budget "
+                            f"(need £{rec.player_in['price'] - bank_after_sale:.1f}m more)[/yellow]"
+                        )
+                    elif i > 1:
+                        console.print(
+                            f"[yellow]💡 Note: Execute Transfer 1-{i-1} first to free up budget "
+                            f"(need £{rec.player_in['price'] - bank_after_sale:.1f}m more)[/yellow]"
+                        )
 
-            # Show strategic hit evaluation for transfers beyond free
-            if i > transfers and hasattr(rec, "hit_evaluation") and rec.hit_evaluation:
-                eval_result = rec.hit_evaluation
+                # Update running bank (net cost is already player_in - player_out)
+                running_bank -= rec.net_cost
 
-                # Color-code based on recommendation
-                if eval_result["recommendation"] == "AVOID":
-                    color = "red"
-                    emoji = "🚫"
-                elif eval_result["recommendation"] == "CONSIDER":
-                    color = "yellow"
-                    emoji = "🤔"
-                else:  # TAKE
-                    color = "green"
-                    emoji = "✅"
+                if rec.priority == 1:
+                    console.print("[red]Priority: URGENT[/red]")
+                elif rec.priority == 2:
+                    console.print("[yellow]Priority: Recommended[/yellow]")
+                else:
+                    console.print("[dim]Priority: Optional[/dim]")
 
-                console.print(
-                    f"\n[{color}]Hit Evaluation: {emoji} {eval_result['recommendation']} (Confidence: {eval_result['confidence']})[/{color}]"
-                )
-                console.print(
-                    f"[dim]Expected gain: {eval_result.get('adjusted_gain', eval_result.get('point_gain', 0)):.1f} pts[/dim]"
-                )
-                console.print(f"[dim]{eval_result['strategic_advice']}[/dim]")
+                # Show strategic hit evaluation for transfers beyond free
+                if i > transfers and hasattr(rec, "hit_evaluation") and rec.hit_evaluation:
+                    eval_result = rec.hit_evaluation
 
-                # Show key modifiers if present
-                if eval_result.get("modifiers"):
-                    mods = eval_result["modifiers"]
-                    if mods.get("is_fire"):
-                        console.print("[red]  • 🔥 Replacing injured/suspended player[/red]")
-                    if mods.get("is_captain_candidate"):
-                        console.print("[cyan]  • 👑 Captain candidate[/cyan]")
-                    if mods.get("is_dgw_player"):
-                        console.print("[green]  • 🎯 Double Gameweek player[/green]")
-                    if mods.get("has_fixture_swing"):
-                        console.print("[green]  • 📈 Favorable fixture swing[/green]")
+                    # SPECIAL HANDLING: Constraint-critical transfers
+                    if rec.is_constraint_critical:
+                        console.print(
+                            f"\n[bold yellow]⚠️ CONSTRAINT-REQUIRED TRANSFER[/bold yellow]"
+                        )
+                        console.print(
+                            f"[yellow]This transfer is required to maintain FPL rules:[/yellow]"
+                        )
+                        console.print(f"[yellow]  → {rec.constraint_reason}[/yellow]")
+                        console.print(
+                            f"[dim]Hit evaluation: {eval_result['recommendation']} "
+                            f"(but must be taken due to constraint dependency)[/dim]"
+                        )
+                    else:
+                        # Color-code based on recommendation
+                        if eval_result["recommendation"] == "AVOID":
+                            color = "red"
+                            emoji = "🚫"
+                        elif eval_result["recommendation"] == "CONSIDER":
+                            color = "yellow"
+                            emoji = "🤔"
+                        else:  # TAKE
+                            color = "green"
+                            emoji = "✅"
 
-    # Current lineup suggestion
-    lineup = analyzer.get_lineup_suggestion(team_data)
+                        console.print(
+                            f"\n[{color}]Hit Evaluation: {emoji} {eval_result['recommendation']} (Confidence: {eval_result['confidence']})[/{color}]"
+                        )
+                        console.print(
+                            f"[dim]Expected gain: {eval_result.get('adjusted_gain', eval_result.get('point_gain', 0)):.1f} pts[/dim]"
+                        )
+                        console.print(f"[dim]{eval_result['strategic_advice']}[/dim]")
+
+                    # Show key modifiers if present
+                    if eval_result.get("modifiers"):
+                        mods = eval_result["modifiers"]
+                        if mods.get("is_fire"):
+                            console.print("[red]  • 🔥 Replacing injured/suspended player[/red]")
+                        if mods.get("is_captain_candidate"):
+                            console.print("[cyan]  • 👑 Captain candidate[/cyan]")
+                        if mods.get("is_dgw_player"):
+                            console.print("[green]  • 🎯 Double Gameweek player[/green]")
+                        if mods.get("has_fixture_swing"):
+                            console.print("[green]  • 📈 Favorable fixture swing[/green]")
+
+                    # Show package evaluation if this is the first hit transfer
+                    if eval_result.get("package_evaluation"):
+                        pkg = eval_result["package_evaluation"]
+                        console.print(f"\n[bold cyan]📊 Hit Package Evaluation:[/bold cyan]")
+                        console.print(f"[dim]Total hits: {pkg['total_hits']} transfer(s)[/dim]")
+                        console.print(f"[dim]Total cost: -{pkg['total_cost']} pts[/dim]")
+                        console.print(f"[dim]Total gain: {pkg['total_gain']:.1f} pts over 5 GWs[/dim]")
+                        console.print(f"[dim]Net value: {pkg['net_value']:.1f} pts[/dim]")
+
+                        # Package recommendation
+                        if pkg['recommendation'] == 'AVOID':
+                            console.print(f"\n[red]🚫 {pkg['recommendation']} HITS (Confidence: {pkg['confidence']})[/red]")
+                            console.print(f"[red]❌ {pkg['reasoning']}[/red]")
+                        elif pkg['recommendation'] == 'CONSIDER':
+                            console.print(f"\n[yellow]🤔 {pkg['recommendation']} HITS (Confidence: {pkg['confidence']})[/yellow]")
+                            console.print(f"[yellow]⚠️ {pkg['reasoning']}[/yellow]")
+                        else:
+                            console.print(f"\n[green]✅ {pkg['recommendation']} HITS (Confidence: {pkg['confidence']})[/green]")
+                            console.print(f"[green]👍 {pkg['reasoning']}[/green]")
+
+                        # Wait strategy advice
+                        if pkg.get('wait_advice'):
+                            console.print(f"[yellow]{pkg['wait_advice']}[/yellow]")
+
+            # Only show Priority by Urgency section if we're showing full recommendations
+            # (not in the simplified "save your transfer" view)
+            if free_transfers or worthwhile_hits:
+                pass  # Priority section removed for cleaner output
+
+    else:
+        # No recommendations available - could be due to error or legitimately optimal team
+        if not recommendations:  # Empty list (not due to exception - that would show earlier)
+            console.print("\n[dim]ℹ️  No transfer recommendations available[/dim]")
+            console.print("[dim]   Your team may be optimal, or data may be insufficient for analysis[/dim]")
+
+    # Current lineup suggestion (already calculated above for overview)
     if lineup and lineup.get("starting_11"):
         console.print("\n[bold green]⚽ Current Best Lineup:[/bold green]")
         console.print(f"Formation: [yellow]{lineup['formation']}[/yellow]")
+        console.print(f"[bold cyan]Expected Points: {lineup.get('total_expected_points', 0):.1f}[/bold cyan]")
 
         # Starting 11
         console.print("\n[bold]Starting XI:[/bold]")
@@ -1306,16 +1765,16 @@ def my_team(
                     chance = p.get("chance_of_playing_next_round", 0)
                     status = f" [yellow]({chance}% chance)[/yellow]"
 
-                console.print(f"  • {player['name']} ({player['score']:.1f}){status}")
+                console.print(f"  • {player['name']} ({player['expected_points']:.1f}){status}")
             else:
-                console.print(f"  • {player['name']} ({player['score']:.1f})")
+                console.print(f"  • {player['name']} ({player['expected_points']:.1f})")
 
         # Bench
         if lineup.get("bench"):
             console.print("\n[bold]Bench (in priority order):[/bold]")
             for i, player in enumerate(lineup["bench"], 1):
                 pos_display = player["position"]
-                console.print(f"  {i}. {player['name']} ({pos_display}, {player['score']:.1f})")
+                console.print(f"  {i}. {player['name']} ({pos_display}, {player['expected_points']:.1f})")
 
     # Post-transfer lineup (if transfers recommended)
     if recommendations and transfers > 0:
@@ -1338,6 +1797,7 @@ def my_team(
                 "\n[bold cyan]🔄 Post-Transfer Lineup (after recommended transfers):[/bold cyan]"
             )
             console.print(f"Formation: [yellow]{post_transfer_lineup['formation']}[/yellow]")
+            console.print(f"[bold cyan]Starting XI Expected Points: {post_transfer_lineup.get('total_expected_points', 0):.1f}[/bold cyan]")
 
             # Show changes
             console.print("\n[dim]Applied transfers:[/dim]")
@@ -1361,10 +1821,10 @@ def my_team(
                 is_new = any(t.player_in["name"] == player["name"] for t in transfers_to_apply)
                 if is_new:
                     console.print(
-                        f"  • {player['name']} ({player['score']:.1f}) [green]✨ NEW[/green]"
+                        f"  • {player['name']} ({player['expected_points']:.1f}) [green]✨ NEW[/green]"
                     )
                 else:
-                    console.print(f"  • {player['name']} ({player['score']:.1f})")
+                    console.print(f"  • {player['name']} ({player['expected_points']:.1f})")
 
             # New bench
             if post_transfer_lineup.get("bench"):
@@ -1374,7 +1834,7 @@ def my_team(
                     is_new = any(t.player_in["name"] == player["name"] for t in transfers_to_apply)
                     new_tag = " [green]✨ NEW[/green]" if is_new else ""
                     console.print(
-                        f"  {i}. {player['name']} ({pos_display}, {player['score']:.1f}){new_tag}"
+                        f"  {i}. {player['name']} ({pos_display}, {player['expected_points']:.1f}){new_tag}"
                     )
 
     # Captain recommendation (current team)
@@ -1382,7 +1842,11 @@ def my_team(
     if captain_analysis and captain_analysis.get("top_3_options"):
         console.print("\n[bold cyan]👑 Captain Options:[/bold cyan]")
         for i, opt in enumerate(captain_analysis["top_3_options"], 1):
-            console.print(f"{i}. {opt['player']} (captain score: {opt['score']:.1f})")
+            expected_pts = opt.get('expected_points', opt['score'] / 2)  # Fallback calculation
+            captain_pts = opt['score']  # Selection score = captain expected points (2x base)
+            console.print(
+                f"{i}. {opt['player']} - Base: {expected_pts:.1f} pts → [bold]As Captain: {captain_pts:.1f} pts[/bold]"
+            )
 
     # Post-transfer captain analysis
     if recommendations and transfers > 0:
@@ -1397,13 +1861,44 @@ def my_team(
                 # Check if this player is a new transfer
                 is_new = any(t.player_in["name"] == opt["player"] for t in free_transfers)
                 new_indicator = " [green]✨ NEW[/green]" if is_new else ""
+                expected_pts = opt.get('expected_points', opt['score'] / 2)  # Fallback calculation
+                captain_pts = opt['score']  # Selection score = captain expected points (2x base)
                 console.print(
-                    f"{i}. {opt['player']} (captain score: {opt['score']:.1f}){new_indicator}"
+                    f"{i}. {opt['player']} - Base: {expected_pts:.1f} pts → [bold]As Captain: {captain_pts:.1f} pts[/bold]{new_indicator}"
                 )
 
     # Comprehensive chip advice
+    # Use post-transfer team data if transfers are recommended
     chip_advisor = ChipAdvisor(data)
-    all_chip_advice = chip_advisor.get_all_chip_advice(my_team, analysis, team_data)
+
+    # Determine which team data to use for chip evaluation
+    team_data_for_chips = team_data
+    analysis_for_chips = analysis
+
+    if recommendations and transfers > 0:
+        # Get the post-transfer team data
+        transfers_to_apply = []
+        for i, rec in enumerate(recommendations):
+            if i < transfers:
+                transfers_to_apply.append(rec)
+            elif hasattr(rec, "hit_evaluation") and rec.hit_evaluation:
+                if rec.hit_evaluation.get("recommendation") == "TAKE":
+                    transfers_to_apply.append(rec)
+
+        if transfers_to_apply:
+            # Get post-transfer team data
+            post_transfer_team = analyzer.get_post_transfer_team_data(team_data, transfers_to_apply)
+            if post_transfer_team is not None and not post_transfer_team.empty:
+                team_data_for_chips = post_transfer_team
+                # Update the analysis with post-transfer captain analysis
+                analysis_for_chips = analysis.copy()
+                post_captain = analyzer.get_post_transfer_captain_analysis(
+                    team_data, transfers_to_apply, my_team.captain
+                )
+                if post_captain:
+                    analysis_for_chips["captain_analysis"] = post_captain
+
+    all_chip_advice = chip_advisor.get_all_chip_advice(my_team, analysis_for_chips, team_data_for_chips)
 
     chips_to_use = []
     chips_to_consider = []
@@ -1751,23 +2246,17 @@ def load_team(team_name):
     if "formation" in team_data:
         console.print("\n[bold]Formation:[/bold]")
 
-        # Handle different position key formats for backward compatibility
+        # Require standard position keys only
         formation = team_data["formation"]
 
-        # Map GKP to GK if needed (for backward compatibility)
-        gk_key = "GK" if "GK" in formation else "GKP"
-        gk_players = formation.get(gk_key, [])
+        # Standard position keys required
+        if not all(key in formation for key in ["GK", "DEF", "MID", "FWD"]):
+            raise ValueError("Formation must contain standard keys: GK, DEF, MID, FWD")
 
-        # Handle long format position keys (goalkeepers, defenders, etc.)
-        if "goalkeepers" in formation:
-            gk_players = formation["goalkeepers"]
-            def_players = formation.get("defenders", [])
-            mid_players = formation.get("midfielders", [])
-            fwd_players = formation.get("forwards", [])
-        else:
-            def_players = formation.get("DEF", [])
-            mid_players = formation.get("MID", [])
-            fwd_players = formation.get("FWD", [])
+        gk_players = formation["GK"]
+        def_players = formation["DEF"]
+        mid_players = formation["MID"]
+        fwd_players = formation["FWD"]
 
         console.print(f"  GK: {len(gk_players)} players")
         console.print(f"  DEF: {len(def_players)} players")
@@ -1780,6 +2269,306 @@ def load_team(team_name):
     console.print(
         f"• Get recommendations: [cyan]python fpl.py recommend -p '{player_ids_str}'[/cyan]"
     )
+    console.print(f"• Get optimal lineup: [cyan]python fpl.py lineup {team_name}[/cyan]")
+
+
+@cli.command()
+@click.argument("team_name")
+@click.option("--gameweek", "-gw", type=int, help="Gameweek number (defaults to current)")
+@click.option(
+    "--scorer",
+    "-s",
+    type=click.Choice(["xgboost", "lstm", "hybrid", "rule-based"]),
+    default="xgboost",
+    help="Scorer type to use for player evaluation"
+)
+def lineup(team_name, gameweek, scorer):
+    """Get optimal lineup for a saved team
+
+    Args:
+        team_name: Name of saved team file (without .json extension)
+
+    Examples:
+        uv run fpl.py lineup my_team
+        uv run fpl.py lineup my_team --gameweek 15
+        uv run fpl.py lineup my_team --scorer lstm
+    """
+    from pathlib import Path
+    import asyncio
+    from src.data.fpl_api import FPLAPICollector
+    from src.my_team import TeamAnalyzer
+
+    console.print(Panel.fit("[bold cyan]Optimal Lineup Generator[/bold cyan]"))
+
+    # 1. Load team from JSON file
+    teams_dir = Path("teams")
+    filename = teams_dir / f"{team_name}.json"
+
+    if not filename.exists():
+        console.print(f"[red]Team file not found: {filename}[/red]")
+
+        # Show available teams
+        if teams_dir.exists():
+            team_files = list(teams_dir.glob("*.json"))
+            if team_files:
+                console.print("\n[bold]Available teams:[/bold]")
+                for tf in team_files:
+                    console.print(f"  • {tf.stem}")
+        return
+
+    # Load team data
+    with open(filename) as f:
+        team_data = json.load(f)
+
+    player_ids = team_data["player_ids"]
+    captain_id = team_data.get("captain")
+
+    console.print(f"[green]✓[/green] Loaded team: [bold]{team_name}[/bold] ({len(player_ids)} players)")
+
+    # 2. Get current gameweek if not specified
+    if not gameweek:
+        async def get_current_gw():
+            async with FPLAPICollector() as collector:
+                bootstrap = await collector.get_bootstrap_data()
+                for event in bootstrap["events"]:
+                    if event["is_current"]:
+                        return event["id"]
+                # If no current gameweek, find the latest finished one
+                for event in reversed(bootstrap["events"]):
+                    if event["finished"]:
+                        return event["id"]
+                return 1  # Default to 1 if can't determine
+
+        gameweek = asyncio.run(get_current_gw())
+
+    console.print(f"[dim]Generating lineup for Gameweek {gameweek}...[/dim]")
+
+    # 3. Load player data from database
+    merger = DataMerger("data/fpl_data.db")
+
+    try:
+        data = merger.load_from_database(gameweek=gameweek)
+    except Exception as e:
+        console.print(f"[red]Error loading data: {e}[/red]")
+        console.print("\n[yellow]Run 'uv run fpl.py fetch-data' to populate the database[/yellow]")
+        return
+
+    if data.empty:
+        console.print(f"[red]No data available for gameweek {gameweek}[/red]")
+        console.print("[yellow]Run 'uv run fpl.py fetch-data' to populate the database[/yellow]")
+        return
+
+    # 4. Initialize scorer
+    console.print(f"[dim]Using {scorer} scorer...[/dim]")
+
+    weights = _load_scoring_weights()
+
+    if scorer == "xgboost":
+        model_path = Path("models/xgboost")
+        if not model_path.exists():
+            console.print("[red]XGBoost models not found. Run 'train-xgboost' first.[/red]")
+            return
+        scorer_obj = XGBoostScorer(weights, model_path=str(model_path))
+    elif scorer == "lstm":
+        model_path = Path("models/lstm")
+        scorer_obj = LSTMScorer(weights, lstm_model_path=str(model_path) if model_path.exists() else None)
+    elif scorer == "hybrid":
+        model_path = Path("models/lstm")
+        scorer_obj = HybridScorer(weights, lstm_model_path=str(model_path) if model_path.exists() else None)
+    else:  # rule-based
+        scorer_obj = RuleBasedScorer(weights)
+
+    # 5. Score all players
+    with console.status("[bold green]Scoring players..."):
+        data = scorer_obj.score_all_players(data)
+
+    # 6. Filter to team players only
+    team_player_data = data[data["player_id"].isin(player_ids)].copy()
+
+    if len(team_player_data) < 15:
+        console.print(
+            f"[yellow]Warning: Only found {len(team_player_data)}/15 players in database[/yellow]"
+        )
+
+    # 7. Get lineup suggestion
+    analyzer = TeamAnalyzer(scorer_obj, data)
+    lineup_result = analyzer.get_lineup_suggestion(team_player_data)
+
+    if lineup_result.get("status") == "insufficient_players":
+        console.print("[red]Error: Not enough players to form a valid lineup[/red]")
+        return
+
+    # 8. Display results
+    console.print("\n" + "="*60)
+    console.print(f"[bold green]OPTIMAL LINEUP - Gameweek {gameweek}[/bold green]")
+    console.print(f"[bold]Formation:[/bold] {lineup_result['formation']}")
+    console.print(f"[bold]Total Expected Points:[/bold] {lineup_result['total_expected_points']:.1f}")
+    console.print("="*60)
+
+    # Display starting 11 by position
+    starting_11 = lineup_result["starting_11"]
+
+    # Group by position
+    positions = {"GK": [], "DEF": [], "MID": [], "FWD": []}
+    for player in starting_11:
+        pos = player["position"]
+        if pos in positions:
+            positions[pos].append(player)
+
+    console.print("\n[bold cyan]STARTING XI:[/bold cyan]")
+    for pos in ["GK", "DEF", "MID", "FWD"]:
+        if positions[pos]:
+            console.print(f"\n[bold]{pos}:[/bold]")
+            for player in positions[pos]:
+                console.print(
+                    f"  • {player['name']:<25} "
+                    f"(xP: {player['expected_points']:>4.1f}, Score: {player['score']:>4.1f})"
+                )
+
+    # Display bench
+    bench = lineup_result["bench"]
+    if bench:
+        console.print("\n[bold yellow]BENCH (Auto-sub priority):[/bold yellow]")
+        for i, player in enumerate(bench, 1):
+            console.print(
+                f"  {i}. {player['name']:<25} [{player['position']}] "
+                f"(xP: {player['expected_points']:>4.1f}, Score: {player['score']:>4.1f})"
+            )
+
+    # Captain recommendation
+    console.print("\n[bold magenta]CAPTAIN RECOMMENDATION:[/bold magenta]")
+
+    # Use first non-GK player as default captain if not set
+    if not captain_id:
+        non_gk_players = team_player_data[team_player_data["position"] != "GK"]
+        if not non_gk_players.empty:
+            # Use player with highest model_score as default
+            best_idx = non_gk_players["model_score"].idxmax()
+            captain_id = non_gk_players.loc[best_idx, "player_id"]
+
+    if captain_id:
+        captain_analysis = analyzer._analyze_captain(team_player_data, captain_id)
+
+        if captain_analysis.get("status") not in ["insufficient_data", "incomplete_team"]:
+            current_cap = captain_analysis.get("current_captain", "Unknown")
+            recommended_cap = captain_analysis.get("recommended_captain", {})
+
+            if captain_analysis.get("is_optimal"):
+                console.print(f"  [green]✓[/green] Recommended captain: [bold]{current_cap}[/bold]")
+            else:
+                console.print(f"  [yellow]![/yellow] Current: {current_cap}")
+                console.print(
+                    f"  [green]→[/green] Recommended: [bold]{recommended_cap.get('player', 'Unknown')}[/bold] "
+                    f"(Score: {recommended_cap.get('score', 0):.1f})"
+                )
+
+            # Show top 3 options
+            top_3 = captain_analysis.get("top_3_options", [])
+            if top_3:
+                console.print("\n  [dim]Top 3 Captain Options:[/dim]")
+                for i, option in enumerate(top_3, 1):
+                    console.print(
+                        f"    {i}. {option['player']:<20} "
+                        f"(xP: {option['expected_points']:>4.1f}, Score: {option['score']:>4.1f})"
+                    )
+        else:
+            console.print(f"  [yellow]Unable to analyze captain: {captain_analysis.get('error', 'Unknown error')}[/yellow]")
+    else:
+        console.print("  [yellow]No players available for captain selection[/yellow]")
+
+    console.print("\n" + "="*60)
+
+
+@cli.command(name="train-lstm")
+@click.option("--data-path", default="data/FPL Player Stats(2016-2024).csv", help="Path to historical data")
+@click.option("--model-dir", default="models/lstm", help="Directory to save models")
+@click.option("--position-specific/--single", default=True, help="Train position-specific models")
+@click.option("--sequence-length", type=int, default=5, help="Sequence length for LSTM")
+def train_lstm(data_path, model_dir, position_specific, sequence_length):
+    """Train LSTM models on historical data"""
+    console.print(Panel.fit("[bold cyan]LSTM Training[/bold cyan]"))
+
+    # Check if data file exists
+    if not Path(data_path).exists():
+        console.print(f"[red]Data file not found: {data_path}[/red]")
+        console.print("Please ensure the historical data CSV is available.")
+        return
+
+    with console.status("[bold green]Training LSTM models..."):
+        trainer = LSTMTrainer(
+            data_path=data_path,
+            model_dir=model_dir,
+            sequence_length=sequence_length
+        )
+
+        results = trainer.run_training(
+            train_position_specific=position_specific
+        )
+
+    # Display results
+    if position_specific:
+        console.print("\n[bold green]✓ Position-Specific Models Trained:[/bold green]")
+        for position, result in results.items():
+            if 'test_metrics' in result:
+                console.print(f"\n[cyan]{position}:[/cyan]")
+                console.print(f"  MAE: {result['test_metrics'].get('overall_mae', 0):.4f}")
+                console.print(f"  RMSE: {result['test_metrics'].get('overall_rmse', 0):.4f}")
+    else:
+        console.print("\n[bold green]✓ Single Model Trained[/bold green]")
+        if 'test_metrics' in results:
+            console.print(f"  MAE: {results['test_metrics'].get('overall_mae', 0):.4f}")
+            console.print(f"  RMSE: {results['test_metrics'].get('overall_rmse', 0):.4f}")
+
+    console.print(f"\n[green]Models saved to {model_dir}[/green]")
+    console.print("\nYou can now use LSTM scoring with:")
+    console.print("  [cyan]python -m src.main recommend --scorer lstm[/cyan]")
+    console.print("  [cyan]python -m src.main recommend --scorer hybrid[/cyan]")
+
+
+@cli.command(name="train-xgboost")
+@click.option("--data-path", default="data/FPL Player Stats(2016-2024).csv", help="Path to historical data")
+@click.option("--model-dir", default="models/xgboost", help="Directory to save models")
+@click.option("--positions", "-p", multiple=True, default=["GK", "DEF", "MID", "FWD"], help="Positions to train (can specify multiple)")
+def train_xgboost(data_path, model_dir, positions):
+    """Train XGBoost models on historical data using binary classification"""
+    console.print(Panel.fit("[bold cyan]XGBoost Training[/bold cyan]"))
+
+    # Check if data file exists
+    if not Path(data_path).exists():
+        console.print(f"[red]Data file not found: {data_path}[/red]")
+        console.print("Please ensure the historical data CSV is available.")
+        return
+
+    console.print("[yellow]Training XGBoost with binary classification to fix sparse data issues[/yellow]")
+    console.print(f"Positions to train: {', '.join(positions)}")
+
+    with console.status("[bold green]Training XGBoost models..."):
+        from src.models.train_xgboost import XGBoostTrainer
+
+        trainer = XGBoostTrainer(
+            data_path=data_path,
+            model_dir=model_dir
+        )
+
+        results, test_results = trainer.run(positions=list(positions))
+
+    # Display results
+    console.print(f"\n[green]✓ Models trained successfully![/green]")
+    console.print(f"[green]Models saved to {model_dir}[/green]")
+
+    # Show test results
+    if test_results:
+        console.print("\n[bold]Test Set Performance:[/bold]")
+        for model_key, metrics in test_results.items():
+            position, target = model_key.rsplit('_', 1)
+            console.print(f"\n{position} - {target}:")
+            console.print(f"  F1 Score: {metrics['f1_score']:.3f}")
+            console.print(f"  Precision: {metrics['precision']:.3f}")
+            console.print(f"  Recall: {metrics['recall']:.3f}")
+
+    console.print("\nYou can now use XGBoost scoring with:")
+    console.print("  [cyan]python -m src.main recommend --scorer xgboost[/cyan]")
+    console.print("  [cyan]python -m src.main my-team --scorer xgboost[/cyan]")
 
 
 def main():

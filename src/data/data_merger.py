@@ -11,6 +11,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from .data_requirements import calculate_elo_diff
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +76,7 @@ class DataMerger:
                 transfers_in INTEGER,
                 transfers_out INTEGER,
                 chance_of_playing_next_round REAL,
+                status TEXT,
                 -- Betting odds
                 odds_goal REAL,
                 odds_assist REAL,
@@ -86,12 +89,10 @@ class DataMerger:
                 opponent_elo REAL,
                 elo_diff REAL,
                 fixture_difficulty INTEGER,
-                fixture_diff_next2 REAL,
-                fixture_diff_next5 REAL,
-                easy_fixtures_next5 INTEGER,
-                hard_fixtures_next5 INTEGER,
                 is_home INTEGER,
                 -- Derived features
+                -- REMOVED forward-looking features (data leakage):
+                -- fixture_diff_next2, fixture_diff_next5, easy_fixtures_next5, hard_fixtures_next5
                 value_ratio REAL,
                 points_per_million REAL,
                 recent_form_5 REAL,
@@ -109,6 +110,7 @@ class DataMerger:
                 data_quality REAL,
                 has_odds_data INTEGER,
                 has_elo_data INTEGER,
+                has_goal_odds INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(player_id, gameweek, season)
             )
@@ -181,6 +183,56 @@ class DataMerger:
         if missing_cols:
             raise ValueError(f"Missing required columns in odds_data: {missing_cols}")
 
+        # CRITICAL FIX: Aggregate odds to one row per player before merging
+        # Odds data can have multiple rows per player (different bookmakers/markets)
+        # which causes Cartesian product explosion during merge
+        initial_odds_count = len(odds_data)
+        unique_players = odds_data["player_id"].nunique()
+
+        # DEBUG: Check for duplicates
+        if initial_odds_count > unique_players:
+            dup_counts = odds_data["player_id"].value_counts()
+            max_dup = dup_counts.max()
+            logger.info(f"Odds data has duplicates: max {max_dup} rows for one player")
+
+        if initial_odds_count > unique_players:
+            logger.info(f"Aggregating {initial_odds_count} odds records to {unique_players} unique players")
+
+            # DEBUG: Log sample player_ids to diagnose position averaging bug
+            sample_ids = sorted(odds_data["player_id"].unique())[:10]
+            logger.info(f"DEBUG - Sample player_ids in odds_data: {sample_ids}")
+            if unique_players < 10:
+                all_ids = sorted(odds_data["player_id"].unique())
+                logger.error(
+                    f"CRITICAL BUG: Only {unique_players} unique player_ids in odds_data! "
+                    f"Expected ~400-500. This indicates player_id contains wrong values. "
+                    f"All unique player_ids: {all_ids}"
+                )
+
+            # Build aggregation dict dynamically based on available columns
+            # CRITICAL FIX: Use CONSENSUS (mean) for both odds AND probabilities
+            # Using min(odds) with mean(prob) was mathematically inconsistent
+            # Industry standard: average across bookmakers for consensus view
+            agg_dict = {
+                "odds_goal": "mean",  # Consensus odds across bookmakers
+                "prob_goal": "mean",  # Consensus probability (consistent with odds)
+            }
+
+            if "odds_assist" in odds_data.columns:
+                agg_dict["odds_assist"] = "mean"  # Consensus odds
+            if "prob_assist" in odds_data.columns:
+                agg_dict["prob_assist"] = "mean"  # Consensus probability
+            if "odds_clean_sheet" in odds_data.columns:
+                agg_dict["odds_clean_sheet"] = "mean"  # Consensus odds
+            if "prob_clean_sheet" in odds_data.columns:
+                agg_dict["prob_clean_sheet"] = "mean"  # Consensus probability
+            if "is_real_odds" in odds_data.columns:
+                agg_dict["is_real_odds"] = "max"  # True if ANY bookmaker has real odds
+
+            # Aggregate to one row per player using consensus (mean) aggregation
+            odds_data = odds_data.groupby("player_id", as_index=False).agg(agg_dict)
+            logger.info(f"Aggregated odds data: {len(odds_data)} unique players (consensus aggregation)")
+
         # Select columns from odds_data
         odds_columns = ["player_id", "odds_goal", "prob_goal"]
         if "odds_assist" in odds_data.columns:
@@ -199,24 +251,85 @@ class DataMerger:
             how="left",  # Use left join to keep ALL FPL players, even without odds
             suffixes=("", "_odds"),
         )
-        # Drop the duplicate player_id column from odds if it exists
-        if "player_id" in merged.columns:
-            merged = merged.drop("player_id", axis=1)
 
-        # Mark players with real odds
+        # VALIDATION: Merge should not create duplicates
+        if len(merged) != len(fpl_data):
+            logger.error(
+                f"Merge created duplicates! Expected {len(fpl_data)} rows, got {len(merged)}. "
+                f"This indicates odds_data still has duplicate player_ids."
+            )
+            raise ValueError(f"Merge integrity check failed: {len(merged)} rows != {len(fpl_data)} expected")
+
+        # CRITICAL FIX: After merge, 'id' from fpl_data is the authoritative player ID
+        # The 'player_id' from odds_data will be NaN for players without odds
+        # Drop player_id and use 'id' as the single source of truth
+        if "player_id" in merged.columns:
+            merged.drop(columns=["player_id"], inplace=True)
+        if "id" in merged.columns:
+            merged.rename(columns={"id": "player_id"}, inplace=True)
+
+        # Mark players with REAL goal scorer odds (player-specific betting markets)
+        # This flag indicates whether prob_goal comes from actual bookmaker odds or should use LSTM/rule-based
         if "is_real_odds" in merged.columns:
-            merged["has_real_odds"] = merged["is_real_odds"].fillna(False)
+            # Fill NaN values in is_real_odds as False (no odds for that player)
+            merged["is_real_odds"] = merged["is_real_odds"].fillna(False)
+            merged["has_goal_odds"] = merged["is_real_odds"]
         else:
             # Check if player has odds data
-            merged["has_real_odds"] = merged["odds_goal"].notna()
+            merged["has_goal_odds"] = merged["odds_goal"].notna()
 
-        # Fill missing odds data with defaults
-        merged["odds_goal"] = merged["odds_goal"].fillna(999.0)  # High odds = low probability
-        merged["prob_goal"] = merged["prob_goal"].fillna(0.001)  # Very low probability
-        if "odds_assist" in merged.columns:
-            merged["odds_assist"] = merged["odds_assist"].fillna(999.0)
-        if "prob_assist" in merged.columns:
-            merged["prob_assist"] = merged["prob_assist"].fillna(0.001)
+        # Use web_name or player_name depending on what's available
+        name_col = "web_name" if "web_name" in merged.columns else "player_name"
+
+        # Count players with and without goal odds by position
+        if "position" in merged.columns:
+            logger.info("Goal scorer odds coverage by position:")
+            for position in ["GK", "DEF", "MID", "FWD"]:
+                pos_mask = merged["position"] == position
+                pos_total = pos_mask.sum()
+                pos_with_odds = (pos_mask & merged["has_goal_odds"]).sum()
+                if pos_total > 0:
+                    logger.info(f"  {position}: {pos_with_odds}/{pos_total} have goal odds ({pos_with_odds*100/pos_total:.1f}%)")
+
+        # CRITICAL FIX: Do NOT fill missing prob_goal with defaults
+        # Players without goal odds will use LSTM/rule-based scoring instead
+        # This preserves player-specific odds and prevents position-level averaging
+
+        missing_prob = merged["prob_goal"].isna().sum()
+        if missing_prob > 0:
+            missing_players = merged[merged["prob_goal"].isna()][name_col].tolist()[:5]
+            logger.info(
+                f"{missing_prob} players without goal scorer odds (will use LSTM/rule-based scoring). "
+                f"Examples: {', '.join(missing_players)}"
+            )
+            # Mark these players explicitly so scoring logic can handle them
+            merged.loc[merged["prob_goal"].isna(), "has_goal_odds"] = False
+
+        # CRITICAL: Validate goalkeeper odds - GKs should have very low prob_goal
+        if "position" in merged.columns:
+            gk_mask = merged["position"] == "GK"
+            high_prob_gks = merged[gk_mask & (merged["prob_goal"] > 0.05)]
+
+            if len(high_prob_gks) > 0:
+                logger.warning(
+                    f"Found {len(high_prob_gks)} goalkeepers with prob_goal > 5%! "
+                    f"This indicates incorrect odds matching."
+                )
+                # Log examples for debugging
+                for _, gk in high_prob_gks.head(5).iterrows():
+                    logger.warning(
+                        f"  GK: {gk.get(name_col, 'Unknown')} - "
+                        f"prob_goal={gk.get('prob_goal', 0):.3f} (should be < 0.05)"
+                    )
+
+                # Fix: Mark as invalid odds (they'll use rule-based scoring instead)
+                merged.loc[gk_mask & (merged["prob_goal"] > 0.05), "prob_goal"] = pd.NA
+                merged.loc[gk_mask & (merged["prob_goal"] > 0.05), "has_goal_odds"] = False
+
+            # GKs rarely have goal scorer odds (correctly) - mark as no odds
+            gks_without_odds = (gk_mask & merged["prob_goal"].isna()).sum()
+            if gks_without_odds > 0:
+                logger.info(f"{gks_without_odds} goalkeepers have no goal odds (expected - GKs rarely score)")
 
         # Add clean sheet probabilities if available
         if clean_sheet_data is not None and not clean_sheet_data.empty:
@@ -250,6 +363,7 @@ class DataMerger:
 
                 # Apply clean sheet probabilities only to defensive players
                 # Non-defensive players shouldn't have clean sheet probabilities
+                merged = merged.copy()
                 non_defensive_mask = ~merged["position"].isin(["GK", "DEF"])
                 merged.loc[non_defensive_mask, "prob_clean_sheet"] = 0.0
 
@@ -270,8 +384,8 @@ class DataMerger:
             merged["prob_clean_sheet"] = np.nan
 
         # Log how many players have odds
-        players_with_odds = merged["has_real_odds"].sum()
-        logger.info(f"Players with betting odds: {players_with_odds}/{len(merged)} ({players_with_odds/len(merged)*100:.1f}%)")
+        players_with_odds = merged["has_goal_odds"].sum()
+        logger.info(f"Players with goal scorer odds: {players_with_odds}/{len(merged)} ({players_with_odds/len(merged)*100:.1f}%)")
 
         logger.info(f"Merged FPL and odds data: {len(merged)} records")
         return merged
@@ -331,24 +445,23 @@ class DataMerger:
 
         # Initialize difficulty columns - will be set from actual fixture data
         data["fixture_difficulty"] = pd.NA
-        data["fixture_diff_next2"] = pd.NA
-        data["fixture_diff_next5"] = pd.NA
-        data["easy_fixtures_next5"] = pd.NA
-        data["hard_fixtures_next5"] = pd.NA
+        # REMOVED forward-looking features (data leakage):
+        # data["fixture_diff_next2"] = pd.NA
+        # data["fixture_diff_next5"] = pd.NA
+        # data["easy_fixtures_next5"] = pd.NA
+        # data["hard_fixtures_next5"] = pd.NA
 
         # Process fixtures for each team
         for team_name, team_id in team_mapping.items():
-            # Get team's upcoming fixtures
+            # Get team's CURRENT gameweek fixture only (no forward-looking)
             team_fixtures_home = fixtures_data[
                 (fixtures_data["team_h"] == team_id)
-                & (fixtures_data["event"] >= current_gameweek)
-                & (fixtures_data["event"] <= current_gameweek + 5)
+                & (fixtures_data["event"] == current_gameweek)
             ].copy()
 
             team_fixtures_away = fixtures_data[
                 (fixtures_data["team_a"] == team_id)
-                & (fixtures_data["event"] >= current_gameweek)
-                & (fixtures_data["event"] <= current_gameweek + 5)
+                & (fixtures_data["event"] == current_gameweek)
             ].copy()
 
             # Add difficulty for home games
@@ -360,47 +473,23 @@ class DataMerger:
             team_fixtures_away["is_home"] = 0
 
             # Combine home and away fixtures
-            all_fixtures = pd.concat([team_fixtures_home, team_fixtures_away])
-            all_fixtures = all_fixtures.sort_values("event")
+            all_fixtures = pd.concat([team_fixtures_home, team_fixtures_away], ignore_index=True)
 
             if not all_fixtures.empty:
-                # Get difficulty ratings
-                difficulties = all_fixtures["difficulty"].values
+                # Current gameweek difficulty ONLY
+                current_diff = all_fixtures["difficulty"].iloc[0]
+                is_home = all_fixtures["is_home"].iloc[0]
+                data = data.copy()
+                data.loc[data["team_name"] == team_name, "fixture_difficulty"] = int(
+                    current_diff
+                )
+                data.loc[data["team_name"] == team_name, "is_home"] = int(is_home)
 
-                # Current gameweek difficulty
-                current_gw_fixtures = all_fixtures[all_fixtures["event"] == current_gameweek]
-                if not current_gw_fixtures.empty:
-                    current_diff = current_gw_fixtures["difficulty"].iloc[0]
-                    is_home = current_gw_fixtures["is_home"].iloc[0]
-                    data.loc[data["team_name"] == team_name, "fixture_difficulty"] = int(
-                        current_diff
-                    )
-                    data.loc[data["team_name"] == team_name, "is_home"] = int(is_home)
-
-                # Next 2 gameweeks average
-                if len(difficulties) >= 2:
-                    data.loc[data["team_name"] == team_name, "fixture_diff_next2"] = float(
-                        np.mean(difficulties[:2])
-                    )
-                elif len(difficulties) > 0:
-                    data.loc[data["team_name"] == team_name, "fixture_diff_next2"] = float(
-                        difficulties[0]
-                    )
-
-                # Next 5 gameweeks average
-                if len(difficulties) > 0:
-                    data.loc[data["team_name"] == team_name, "fixture_diff_next5"] = float(
-                        np.mean(difficulties[:5])
-                    )
-                    # Count easy and hard fixtures
-                    easy_count = sum(1 for d in difficulties[:5] if d <= 2)
-                    hard_count = sum(1 for d in difficulties[:5] if d >= 4)
-                    data.loc[data["team_name"] == team_name, "easy_fixtures_next5"] = int(
-                        easy_count
-                    )
-                    data.loc[data["team_name"] == team_name, "hard_fixtures_next5"] = int(
-                        hard_count
-                    )
+                # REMOVED forward-looking calculations (data leakage):
+                # - fixture_diff_next2
+                # - fixture_diff_next5
+                # - easy_fixtures_next5
+                # - hard_fixtures_next5
 
         logger.info(f"Added fixture difficulty for {len(team_mapping)} teams")
         return data
@@ -425,6 +514,8 @@ class DataMerger:
             "assists",
             "expected_goals",
             "expected_assists",
+            "expected_goals_per_90",
+            "expected_assists_per_90",
             "ict_index",
             "selected_by_percent",
         ]
@@ -433,21 +524,49 @@ class DataMerger:
                 data[col] = pd.to_numeric(data[col], errors="coerce")
 
         # Value metrics - safe division with minimum price
+        # CRITICAL FIX: Check for total_points column before accessing
         safe_price = data["price"].clip(lower=0.1)  # Ensure minimum price of 0.1
-        data["value_ratio"] = data["total_points"] / safe_price
-        if "points_per_game" in data.columns:
-            data["points_per_million"] = data["points_per_game"] / safe_price
-        else:
-            data["points_per_million"] = data["total_points"] / safe_price
 
-        # Form metrics (would be better with historical data)
-        data["recent_form_5"] = data["form"].fillna(0)
+        if "total_points" not in data.columns:
+            logger.error(
+                "total_points column missing from data. Cannot calculate value metrics. "
+                "This indicates data fetch is incomplete. Setting value metrics to 0."
+            )
+            data["value_ratio"] = 0.0
+            data["points_per_million"] = 0.0
+        else:
+            data["value_ratio"] = data["total_points"] / safe_price
+            if "points_per_game" in data.columns:
+                data["points_per_million"] = data["points_per_game"] / safe_price
+            else:
+                data["points_per_million"] = data["total_points"] / safe_price
+
+        # Form metrics - require real data
+        if data["form"].isna().any():
+            missing_count = data["form"].isna().sum()
+            raise ValueError(f"Missing form data for {missing_count} players. Cannot proceed without form data.")
+        data["recent_form_5"] = data["form"]
 
         # Ownership delta (change in ownership)
-        data["ownership_delta"] = data.groupby("id")["selected_by_percent"].diff()
+        # CRITICAL FIX: Normalize ownership to numeric and handle missing values
+        if "selected_by_percent" in data.columns:
+            # Ensure numeric type (sometimes comes as string from API)
+            data["selected_by_percent"] = pd.to_numeric(
+                data["selected_by_percent"],
+                errors='coerce'
+            ).fillna(0.0)
 
-        # Fixture difficulty from Elo difference
-        data["elo_diff"] = data["team_elo"] - data["opponent_elo"]
+            # Calculate ownership change (positive = increasing popularity)
+            data["ownership_delta"] = data.groupby("player_id")["selected_by_percent"].diff().fillna(0.0)
+        else:
+            data["ownership_delta"] = 0.0
+
+        # Fixture difficulty from Elo difference (if available)
+        if "team_elo" in data.columns and "opponent_elo" in data.columns:
+            # Use shared ELO capping function
+            data["elo_diff"] = calculate_elo_diff(data["team_elo"], data["opponent_elo"])
+        else:
+            data["elo_diff"] = 0
         # Convert pd.cut categorical to regular integers to avoid Series type in database
         fixture_diff_categorical = pd.cut(
             data["elo_diff"],
@@ -456,7 +575,7 @@ class DataMerger:
         )
         # Convert to regular integers, not categorical
         # Create new column for Elo-based difficulty instead of overwriting
-        data["fixture_difficulty_elo"] = fixture_diff_categorical.astype("int64")
+        data["fixture_difficulty_elo"] = pd.to_numeric(fixture_diff_categorical, errors='coerce').fillna(3).astype(int)
 
         # Position-specific features
         data["is_goalkeeper"] = (data["position"] == "GK").astype(int)
@@ -467,33 +586,90 @@ class DataMerger:
         # Clean sheet probability - only use if real data available
         # NO ESTIMATION - leave as NaN if not available from real odds
 
-        # Goal involvement rate - safe division
-        minutes_played = data["minutes"].fillna(0).clip(lower=1)  # At least 1 minute
+        # Goal involvement rate - require real data
+        if data["minutes"].isna().any():
+            raise ValueError(f"Missing minutes data for {data['minutes'].isna().sum()} players.")
+        if data["goals_scored"].isna().any():
+            raise ValueError(f"Missing goals_scored data for {data['goals_scored'].isna().sum()} players.")
+        if data["assists"].isna().any():
+            raise ValueError(f"Missing assists data for {data['assists'].isna().sum()} players.")
+
+        minutes_played = data["minutes"].clip(lower=1)  # At least 1 minute
         games_played = (minutes_played / 90).clip(lower=0.1)  # At least 0.1 games
-        data["goal_involvement_rate"] = (  # Rate per game, not total
-            data["goals_scored"].fillna(0) + data["assists"].fillna(0)
+        data["goal_involvement_rate"] = (
+            data["goals_scored"] + data["assists"]
         ) / games_played
 
-        # ICT per 90 - safe division
-        data["ict_per_90"] = data["ict_index"].fillna(0) / games_played
+        # ICT per 90 - require real data
+        if data["ict_index"].isna().any():
+            raise ValueError(f"Missing ict_index data for {data['ict_index'].isna().sum()} players.")
+        data["ict_per_90"] = data["ict_index"] / games_played
 
-        # Expected vs actual performance
-        data["goals_vs_xg"] = data["goals_scored"] - data["expected_goals"].fillna(0)
-        data["assists_vs_xa"] = data["assists"] - data["expected_assists"].fillna(0)
+        # Normalize cumulative expected stats to per-90 values
+        # FPL provides season cumulative xG/xA, we need per-game values
+        minutes_safe = data["minutes"].clip(lower=90)  # Avoid division issues for low-minute players
+        games_played_90 = minutes_safe / 90.0
 
-        # Availability flag - require chance_of_playing_next_round to exist
-        if "chance_of_playing_next_round" not in data.columns:
-            raise ValueError("Missing required column: chance_of_playing_next_round")
-        # Conservative approach: only consider players available if explicitly >= 75%
-        # NaN is treated as uncertain (50% assumed) unless player has been playing recently
-        chance = data["chance_of_playing_next_round"].copy()
+        # Create per-90 versions of expected stats
+        if "expected_goals" in data.columns and not data["expected_goals"].isna().all():
+            data["expected_goals_per_90"] = data["expected_goals"] / games_played_90
+            # Cap at realistic maximum (2.0 xG per 90 is extremely high)
+            data["expected_goals_per_90"] = data["expected_goals_per_90"].clip(upper=2.0)
+        else:
+            data["expected_goals_per_90"] = 0.0
 
-        # For NaN values, check if player has been playing recently (form > 0 suggests they're active)
-        has_recent_form = data.get("form", 0) > 0
-        # Use mask to fill different values based on form
-        chance = chance.where(chance.notna(), other=np.where(has_recent_form, 100, 50))
+        if "expected_assists" in data.columns and not data["expected_assists"].isna().all():
+            data["expected_assists_per_90"] = data["expected_assists"] / games_played_90
+            # Cap at realistic maximum (1.0 xA per 90 is very high)
+            data["expected_assists_per_90"] = data["expected_assists_per_90"].clip(upper=1.0)
+        else:
+            data["expected_assists_per_90"] = 0.0
 
-        data["is_available"] = (chance >= 75).astype(int)
+        # Expected vs actual performance - use per-90 normalized values
+        if data["expected_goals_per_90"].isna().any():
+            raise ValueError(f"Missing expected_goals data for {data['expected_goals_per_90'].isna().sum()} players.")
+        if data["expected_assists_per_90"].isna().any():
+            raise ValueError(f"Missing expected_assists data for {data['expected_assists_per_90'].isna().sum()} players.")
+
+        # Calculate per-90 actual stats for comparison
+        data["goals_per_90"] = data["goals_scored"] / games_played_90
+        data["assists_per_90"] = data["assists"] / games_played_90
+
+        # Performance differentials (per-90 basis)
+        data["goals_vs_xg"] = data["goals_per_90"] - data["expected_goals_per_90"]
+        data["assists_vs_xa"] = data["assists_per_90"] - data["expected_assists_per_90"]
+
+        # Availability flag - check status field first for definitive unavailability
+        # Status codes: 'a'=available, 'd'=doubtful, 'i'=injured, 's'=suspended, 'u'=unavailable
+        if "status" in data.columns:
+            # Players with status 's' (suspended), 'i' (injured), or 'u' (unavailable) are definitely unavailable
+            unavailable_statuses = ['s', 'i', 'u']
+            definitely_unavailable = data["status"].isin(unavailable_statuses)
+
+            # For available/doubtful players, check chance_of_playing_next_round
+            if "chance_of_playing_next_round" in data.columns:
+                chance = data["chance_of_playing_next_round"].copy()
+                # NaN chance means no injury concern (assume 100%) for available/doubtful players only
+                available_or_doubtful = data["status"].isin(['a', 'd'])
+                chance = chance.where(
+                    chance.notna(),
+                    other=np.where(available_or_doubtful, 100, 0)
+                )
+                # is_available = 1 if status is not unavailable AND chance >= 75%
+                data["is_available"] = (~definitely_unavailable & (chance >= 75)).astype(int)
+            else:
+                # No chance_of_playing data - rely solely on status
+                data["is_available"] = (~definitely_unavailable).astype(int)
+        elif "chance_of_playing_next_round" in data.columns:
+            # Fallback: no status field, use only chance_of_playing (legacy behavior with fix)
+            chance = data["chance_of_playing_next_round"].copy()
+            # NaN is treated as 100 (no injury concern) - assume available
+            chance = chance.fillna(100)
+            data["is_available"] = (chance >= 75).astype(int)
+        else:
+            # No availability data at all - assume all players available
+            logger.warning("No status or chance_of_playing data - assuming all players available")
+            data["is_available"] = 1
 
         # Data quality score
         data["data_quality"] = self._calculate_data_quality(data)
@@ -573,24 +749,19 @@ class DataMerger:
             )
 
         unified = self.merge_fpl_and_odds(unified, odds_data, clean_sheet_data)
-        unified["has_odds_data"] = 1
+        # has_goal_odds flag is set during merge (player-specific)
+        # Don't override it with a blanket value
 
-        # TODO: Implement proper Elo data source
-        # For now, skip Elo requirement to test chance_of_playing_next_round fix
-        # Uncomment when Elo data source is available:
-        # if elo_data is None or elo_data.empty:
-        #     raise ValueError("Elo ratings data is required for team strength assessment.")
-        
+        # Add Elo data if available
         if elo_data is not None and not elo_data.empty:
             unified = self.add_elo_ratings(unified, elo_data)
             unified["has_elo_data"] = 1
         else:
-            # Skip Elo data for now - this should be fixed with proper data source
+            logger.info("No Elo ratings data provided, using fixture difficulty as proxy for team strength")
             unified["has_elo_data"] = 0
-            # Add placeholder columns that are expected downstream
-            unified["team_elo"] = 1500  # Base Elo rating
+            # Set default Elo values
+            unified["team_elo"] = 1500  # Default Elo rating
             unified["opponent_elo"] = 1500
-            unified["elo_diff"] = 0
 
         # Require fixture data
         if fixtures_data is None or fixtures_data.empty:
@@ -602,11 +773,16 @@ class DataMerger:
         unified = self.calculate_derived_features(unified)
 
         # Rename columns for consistency
+        # NOTE: Do NOT rename 'id' to 'player_id' - player_id already exists from odds merge
+        # The 'id' column from FPL data appears to be team_id or element_type, not player_id
         column_mapping = {
-            "id": "player_id",
             "web_name": "player_name",
             "points_per_game": "avg_points",
         }
+
+        # Only rename id to player_id if player_id doesn't exist yet
+        if "player_id" not in unified.columns and "id" in unified.columns:
+            column_mapping["id"] = "player_id"
 
         unified = unified.rename(columns=column_mapping)
 
@@ -641,7 +817,8 @@ class DataMerger:
 
         # Add elo_diff
         if "team_elo" in unified.columns and "opponent_elo" in unified.columns:
-            unified["elo_diff"] = unified["team_elo"] - unified["opponent_elo"]
+            # Use shared ELO capping function
+            unified["elo_diff"] = calculate_elo_diff(unified["team_elo"], unified["opponent_elo"])
         else:
             unified["elo_diff"] = 0.0
 
@@ -685,6 +862,8 @@ class DataMerger:
             "ict_index",
             "expected_goals",
             "expected_assists",
+            "expected_goals_per_90",
+            "expected_assists_per_90",
             "expected_goal_involvements",
             "expected_goals_conceded",
             "form",
@@ -701,16 +880,16 @@ class DataMerger:
             "opponent_elo",
             "elo_diff",
             "fixture_difficulty",
-            "fixture_diff_next2",
-            "fixture_diff_next5",
-            "easy_fixtures_next5",
-            "hard_fixtures_next5",
+            # REMOVED: Forward-looking features (data leakage prevention):
+            # "fixture_diff_next2", "fixture_diff_next5", "easy_fixtures_next5", "hard_fixtures_next5"
             "value_ratio",
             "points_per_million",
             "recent_form_5",
             "ownership_delta",
             "goal_involvement",
             "ict_per_90",
+            "goals_per_90",
+            "assists_per_90",
             "goals_vs_xg",
             "assists_vs_xa",
             "chance_of_playing_next_round",
@@ -722,7 +901,9 @@ class DataMerger:
             "data_quality",
             "has_odds_data",
             "has_elo_data",
+            "has_goal_odds",
             "is_home",
+            "status",
         ]
 
         # Keep only available columns
@@ -745,6 +926,11 @@ class DataMerger:
         """
         df_clean = data.copy()
 
+        # Convert boolean columns to integers (0/1)
+        for col in df_clean.columns:
+            if df_clean[col].dtype == 'bool':
+                df_clean[col] = df_clean[col].astype(int)
+
         # Ensure no Series or complex objects in cells
         for col in df_clean.columns:
             try:
@@ -752,9 +938,9 @@ class DataMerger:
                 if pd.api.types.is_categorical_dtype(df_clean[col]):
                     # Check if categories are numeric
                     if pd.api.types.is_numeric_dtype(df_clean[col].cat.categories):
-                        df_clean[col] = df_clean[col].astype("int64")
+                        df_clean[col] = pd.to_numeric(df_clean[col], errors='coerce').fillna(0).astype("int64")
                     else:
-                        df_clean[col] = df_clean[col].astype("object")
+                        df_clean[col] = df_clean[col].astype(str)
 
                 # Check for any Series values in the column
                 if df_clean[col].apply(lambda x: isinstance(x, pd.Series)).any():
@@ -764,9 +950,9 @@ class DataMerger:
 
                 # Convert numpy types
                 if df_clean[col].dtype.name.startswith("int"):
-                    df_clean[col] = df_clean[col].astype(int, errors="ignore")
+                    df_clean[col] = pd.to_numeric(df_clean[col], errors='coerce').fillna(0).astype(int)
                 elif df_clean[col].dtype.name.startswith("float"):
-                    df_clean[col] = df_clean[col].astype(float, errors="ignore")
+                    df_clean[col] = pd.to_numeric(df_clean[col], errors='coerce').astype(float)
 
             except Exception as e:
                 logger.debug(f"Could not clean column {col}: {e}")
@@ -798,12 +984,25 @@ class DataMerger:
             data = data.loc[:, ~data.columns.duplicated(keep="first")]
             logger.info(f"Data shape after removing duplicate columns: {data.shape}")
 
-        # Remove any duplicate player_id records (keep first)
+        # Check for duplicate player_id records
         if "player_id" in data.columns:
             before_count = len(data)
-            data = data.drop_duplicates(subset=["player_id", "gameweek", "season"], keep="first")
-            if before_count != len(data):
-                logger.warning(f"Removed {before_count - len(data)} duplicate player records")
+            # Check if duplicates exist
+            duplicates = data[data.duplicated(subset=["player_id", "gameweek", "season"], keep=False)]
+
+            if len(duplicates) > 0:
+                logger.error(f"Found {len(duplicates)} duplicate records before save!")
+                logger.error(f"Sample duplicates:\n{duplicates[['player_id', 'player_name', 'gameweek', 'season']].head(20)}")
+                # Show unique player_id count
+                unique_count = data["player_id"].nunique()
+                logger.error(f"Unique player_ids: {unique_count}, Total rows: {before_count}")
+
+                # This should NOT happen - raise error instead of silently deduplicating
+                raise ValueError(
+                    f"Data integrity error: Found {len(duplicates)} duplicate player records. "
+                    f"This indicates a bug in the data pipeline that must be fixed."
+                )
+
             logger.info(f"Saving {len(data)} unique records to database")
 
         try:
@@ -998,7 +1197,7 @@ class DataMerger:
         query = """
             SELECT * FROM player_gameweek_stats
             WHERE (player_id, gameweek) IN (
-                SELECT player_id, MAX(gameweek) 
+                SELECT player_id, MAX(gameweek)
                 FROM player_gameweek_stats
                 GROUP BY player_id
             )
@@ -1008,6 +1207,62 @@ class DataMerger:
 
         data = pd.read_sql_query(query, self.conn, params=[top_n])
         return data
+
+    def get_latest_complete_gameweek_data(
+        self,
+        min_players: int = 100,
+        season: Optional[str] = None
+    ) -> pd.DataFrame:
+        """Get all player data from the most recent complete gameweek
+
+        A "complete" gameweek is one with at least min_players records.
+        This is useful when the current gameweek has incomplete data.
+
+        Args:
+            min_players: Minimum number of players to consider gameweek complete
+            season: Optional season filter
+
+        Returns:
+            DataFrame with all players from most recent complete gameweek
+        """
+        # Find the most recent gameweek with at least min_players
+        count_query = """
+            SELECT gameweek, COUNT(*) as player_count
+            FROM player_gameweek_stats
+            WHERE 1=1
+        """
+        params = []
+
+        if season:
+            count_query += " AND season = ?"
+            params.append(season)
+
+        count_query += """
+            GROUP BY gameweek
+            HAVING COUNT(*) >= ?
+            ORDER BY gameweek DESC
+            LIMIT 1
+        """
+        params.append(min_players)
+
+        result = pd.read_sql_query(count_query, self.conn, params=params)
+
+        if result.empty:
+            logger.warning(
+                f"No complete gameweek found with >= {min_players} players"
+            )
+            return pd.DataFrame()
+
+        latest_complete_gw = int(result.iloc[0]["gameweek"])
+        player_count = int(result.iloc[0]["player_count"])
+
+        logger.info(
+            f"Found latest complete gameweek: GW{latest_complete_gw} "
+            f"with {player_count} players"
+        )
+
+        # Load all data from this gameweek
+        return self.load_from_database(gameweek=latest_complete_gw, season=season)
 
     def close(self):
         """Close database connection"""

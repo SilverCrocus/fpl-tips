@@ -532,6 +532,14 @@ class PlayerPropsCollector:
         )
         player_summary["bookmaker_name"] = player_summary["player_name"]
 
+        # DEBUG: Log fpl_players_df IDs to diagnose position averaging bug
+        if "id" in fpl_players_df.columns:
+            sample_fpl_ids = sorted(fpl_players_df["id"].unique())[:10]
+            logger.info(f"DEBUG - Sample FPL player IDs being passed to matcher: {sample_fpl_ids}")
+            logger.info(f"DEBUG - Total unique FPL player IDs: {fpl_players_df['id'].nunique()}")
+        else:
+            logger.error("CRITICAL BUG: fpl_players_df has no 'id' column!")
+
         # Match players using enhanced matcher
         matches = matcher.match_players(
             fpl_players_df, player_summary, threshold=0.75  # Lower threshold to catch more matches
@@ -558,22 +566,55 @@ class PlayerPropsCollector:
         if matched_odds:
             result_df = pd.DataFrame(matched_odds)
 
-            # Log matching statistics
+            # Log matching statistics with position breakdown
             total_fpl = len(fpl_players_df)
             matched = len(matched_odds)
             logger.info(
                 f"Matched {matched}/{total_fpl} FPL players to bookmaker odds ({matched*100/total_fpl:.1f}%)"
             )
 
-            # Log some sample matches for verification
+            # Log position-specific match rates
+            if "position" in fpl_players_df.columns:
+                matched_ids = set(result_df["player_id"].values)
+                for position in ["GK", "DEF", "MID", "FWD"]:
+                    pos_total = len(fpl_players_df[fpl_players_df["position"] == position])
+                    pos_matched = len([pid for pid in matched_ids if pid in fpl_players_df[fpl_players_df["position"] == position]["id"].values])
+                    if pos_total > 0:
+                        logger.info(
+                            f"  {position}: {pos_matched}/{pos_total} matched ({pos_matched*100/pos_total:.1f}%)"
+                        )
+
+            # Log high-value players that were NOT matched (critical for user visibility)
+            unmatched_ids = set(fpl_players_df["id"].values) - matched_ids
+            if unmatched_ids and "now_cost" in fpl_players_df.columns:
+                unmatched_df = fpl_players_df[fpl_players_df["id"].isin(unmatched_ids)]
+                high_value_unmatched = unmatched_df[unmatched_df["now_cost"] >= 80]  # >= £8.0m
+                if not high_value_unmatched.empty:
+                    logger.warning(
+                        f"HIGH-VALUE PLAYERS WITHOUT ODDS: {len(high_value_unmatched)} players >= £8.0m unmatched"
+                    )
+                    for _, player in high_value_unmatched.head(10).iterrows():
+                        logger.warning(
+                            f"  - {player.get('web_name', 'Unknown')} ({player.get('position', '?')}) "
+                            f"£{player['now_cost']/10:.1f}m - {player.get('team_name', 'Unknown')}"
+                        )
+
+            # Log confidence distribution
             if matched > 0:
                 high_confidence = result_df[result_df["match_confidence"] > 0.9]
-                if not high_confidence.empty:
-                    logger.debug(f"High confidence matches: {len(high_confidence)}")
-
+                med_confidence = result_df[(result_df["match_confidence"] >= 0.8) & (result_df["match_confidence"] <= 0.9)]
                 low_confidence = result_df[result_df["match_confidence"] < 0.8]
+
+                logger.info(f"Match confidence: {len(high_confidence)} high (>90%), {len(med_confidence)} medium (80-90%), {len(low_confidence)} low (<80%)")
+
                 if not low_confidence.empty:
-                    logger.debug(f"Low confidence matches: {len(low_confidence)}")
+                    logger.warning(f"Low confidence matches that may be incorrect:")
+                    for _, match in low_confidence.head(5).iterrows():
+                        player_info = fpl_players_df[fpl_players_df["id"] == match["player_id"]].iloc[0]
+                        logger.warning(
+                            f"  - {player_info.get('web_name', 'Unknown')} "
+                            f"(confidence: {match['match_confidence']:.2f})"
+                        )
 
             return result_df[["player_id", "odds_goal", "prob_goal", "is_real_odds"]]
         else:

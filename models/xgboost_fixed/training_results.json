@@ -1,0 +1,162 @@
+{
+  "training": {
+    "GK": {
+      "has_return": {
+        "metrics": {
+          "train_f1": 0.4747663551401869,
+          "train_precision": 0.3139325842696629,
+          "train_recall": 0.9735191637630662,
+          "train_log_loss": 0.5115957843358976,
+          "val_f1": 0.47082906857727735,
+          "val_precision": 0.30997304582210244,
+          "val_recall": 0.9787234042553191,
+          "val_log_loss": 0.4979675369510202,
+          "val_confusion_matrix": [
+            [
+              2034,
+              512
+            ],
+            [
+              5,
+              230
+            ]
+          ]
+        },
+        "class_weight": 9.538675958188154
+      },
+      "clean_sheet": {
+        "metrics": {
+          "train_f1": 0.43785950845389576,
+          "train_precision": 0.28218377892608404,
+          "train_recall": 0.9766718506998445,
+          "train_log_loss": 0.513913820708911,
+          "val_f1": 0.4281217208814271,
+          "val_precision": 0.2738255033557047,
+          "val_recall": 0.9807692307692307,
+          "val_log_loss": 0.5015685186850118,
+          "val_confusion_matrix": [
+            [
+              2032,
+              541
+            ],
+            [
+              4,
+              204
+            ]
+          ]
+        },
+        "class_weight": 10.759720062208398
+      }
+    },
+    "DEF": {
+      "has_return": {
+        "metrics": {
+          "train_f1": 0.49683837787707613,
+          "train_precision": 0.3366659049360146,
+          "train_recall": 0.9477323898359601,
+          "train_log_loss": 0.5463034577751842,
+          "val_f1": 0.487639864689045,
+          "val_precision": 0.3283111422564821,
+          "val_recall": 0.9474216380182002,
+          "val_log_loss": 0.5274785354690766,
+          "val_confusion_matrix": [
+            [
+              6226,
+              1917
+            ],
+            [
+              52,
+              937
+            ]
+          ]
+        },
+        "class_weight": 6.779832743647475
+      },
+      "clean_sheet": {
+        "metrics": {
+          "train_f1": 0.4429068718036873,
+          "train_precision": 0.2877967048310528,
+          "train_recall": 0.9606636838180462,
+          "train_log_loss": 0.5485377761820612,
+          "val_f1": 0.4351508734780307,
+          "val_precision": 0.28035470668485674,
+          "val_recall": 0.9716312056737588,
+          "val_log_loss": 0.528655656420245,
+          "val_confusion_matrix": [
+            [
+              6176,
+              2110
+            ],
+            [
+              24,
+              822
+            ]
+          ]
+        },
+        "class_weight": 8.018456375838927
+      }
+    }
+  },
+  "test": {
+    "GK_has_return": {
+      "f1_score": 0.38016528925619836,
+      "precision": 0.23809523809523808,
+      "recall": 0.9426229508196722,
+      "log_loss": 0.4876181425985107,
+      "n_samples": 2153,
+      "n_positive": 122
+    },
+    "GK_clean_sheet": {
+      "f1_score": 0.3310810810810811,
+      "precision": 0.20123203285420946,
+      "recall": 0.9333333333333333,
+      "log_loss": 0.49112038042790845,
+      "n_samples": 2153,
+      "n_positive": 105
+    },
+    "DEF_has_return": {
+      "f1_score": 0.429717180244829,
+      "precision": 0.2801320858558063,
+      "recall": 0.9221014492753623,
+      "log_loss": 0.5319171229325768,
+      "n_samples": 5990,
+      "n_positive": 552
+    },
+    "DEF_clean_sheet": {
+      "f1_score": 0.3474137931034483,
+      "precision": 0.21277719112988383,
+      "recall": 0.9460093896713615,
+      "log_loss": 0.5349454743903436,
+      "n_samples": 5990,
+      "n_positive": 426
+    }
+  },
+  "config": {
+    "train_seasons": [
+      "2016/17",
+      "2017/18",
+      "2018/19",
+      "2019/20",
+      "2020/21",
+      "2021/22"
+    ],
+    "val_season": "2022/23",
+    "test_season": "2023/24",
+    "model_params": {
+      "objective": "binary:logistic",
+      "eval_metric": "logloss",
+      "max_depth": 3,
+      "learning_rate": 0.01,
+      "n_estimators": 100,
+      "subsample": 0.8,
+      "colsample_bytree": 0.8,
+      "min_child_weight": 1,
+      "gamma": 0.1,
+      "reg_alpha": 0.01,
+      "reg_lambda": 1,
+      "random_state": 42,
+      "n_jobs": -1,
+      "verbosity": 0
+    }
+  }
+}

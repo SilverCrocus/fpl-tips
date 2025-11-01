@@ -5,10 +5,12 @@ A data-driven Fantasy Premier League (FPL) tool that provides weekly transfer re
 ## Features ✨
 
 - **Real-time Data Integration**: Fetches latest FPL player stats and TAB betting odds
-- **ML-Powered Predictions**: Rule-based scorer with position-specific formulas optimized through backtesting
+- **ML-Powered Predictions**: XGBoost + LSTM models with position-specific scoring (109 clean features)
 - **Smart Recommendations**: Transfer suggestions, captain picks, and chip timing
 - **TAB Odds Integration**: Uses only TAB bookmaker odds via The Odds API to save requests
 - **Fast Package Management**: Uses `uv` for lightning-fast dependency management
+- **Data Quality**: Single-gameweek extraction prevents data leakage, proper temporal alignment
+- **Comprehensive Testing**: 23 regression tests covering edge cases and data validation
 
 ## Quick Start 🏃‍♂️
 

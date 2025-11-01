@@ -352,12 +352,12 @@ class TeamBuilder:
             table.add_column("Fixtures", style="dim", width=20)
 
             for i, (_, player) in enumerate(page_players.iterrows(), 1):
-                # Get fixture difficulty info
-                fixtures = []
-                for col in ["fixture_diff_next2", "fixture_diff_next5"]:
-                    if col in player and not pd.isna(player[col]):
-                        fixtures.append(f"{col[-1]}GW: {player[col]:.1f}")
-                fixture_str = " | ".join(fixtures) if fixtures else "N/A"
+                # Get current fixture difficulty info
+                # Note: Using fixture_difficulty (current GW) instead of removed forward-looking columns
+                if "fixture_difficulty" in player and not pd.isna(player["fixture_difficulty"]):
+                    fixture_str = f"Current: {player['fixture_difficulty']:.1f}"
+                else:
+                    fixture_str = "N/A"
 
                 table.add_row(
                     str(i),

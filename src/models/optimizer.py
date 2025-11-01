@@ -60,16 +60,10 @@ class FeatureEngineer:
             df["value_percentile"] = df["points_per_million"].rank(pct=True)
 
         # Fixture-weighted features
-        if all(
-            col in df.columns
-            for col in ["fixture_difficulty", "fixture_diff_next2", "fixture_diff_next5"]
-        ):
+        # Note: Using only fixture_difficulty (current GW) - forward-looking columns removed
+        if "fixture_difficulty" in df.columns:
             # Lower is better for fixtures, so invert
-            df["fixture_score"] = (
-                (6 - df["fixture_difficulty"]) * 0.5
-                + (6 - df["fixture_diff_next2"]) * 0.3
-                + (6 - df["fixture_diff_next5"]) * 0.2
-            )
+            df["fixture_score"] = (6 - df["fixture_difficulty"])
 
         # Position-specific features
         if "position" in df.columns:
