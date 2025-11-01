@@ -13,20 +13,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ### Running the Application
 ```bash
-# GUI Application (Streamlit)
-uv run python run_gui.py                  # Standard GUI on http://localhost:8501
-uv run python run_gui.py --advanced       # Advanced GUI with analysis
-uv run streamlit run app.py               # Direct Streamlit execution
+# Primary CLI Commands (via fpl.py entry point)
+uv run fpl.py fetch                       # Fetch latest FPL/odds data + retrain models
+uv run fpl.py my-team 7954125             # Analyze FPL team by ID with recommendations
+uv run fpl.py quick-build                 # Quickly build optimal team (default: xgboost scorer)
+uv run fpl.py quick-build --budget 98.5   # Custom budget
+uv run fpl.py quick-build --scorer lstm   # Use different scorer (lstm/xgboost/hybrid/rule-based)
 
-# CLI Commands (via fpl.py entry point or src.main module)
+# Additional CLI Commands
 uv run fpl.py status                      # Check system status and API limits
-uv run fpl.py fetch-data                  # Fetch latest FPL and odds data
+uv run fpl.py fetch-data                  # Fetch data only (no training)
 uv run fpl.py fetch-data --gameweek 10    # Fetch specific gameweek
 uv run fpl.py recommend                   # Get player recommendations
 uv run fpl.py recommend --position MID --max-price 10.0 --top 5
 uv run fpl.py build-team                  # Interactive team builder
-uv run fpl.py build-team --budget 98.5    # Custom budget
-uv run fpl.py my-team 7954125             # Analyze FPL team by ID
 uv run fpl.py load-team my_team           # Load saved team configuration
 uv run fpl.py backtest                    # Run backtesting
 uv run fpl.py backtest --start-gw 5 --end-gw 20
@@ -41,10 +41,9 @@ uv run python -m src.main train-xgboost --positions MID FWD  # Train XGBoost for
 
 ### Testing
 ```bash
-uv run pytest                             # Run all tests
-uv run pytest tests/test_optimizer.py    # Run specific test file
-uv run pytest -v                          # Verbose output
-uv run pytest -k "test_name"              # Run specific test by name pattern
+uv run pytest                             # Run integration test
+uv run pytest tests/test_integration.py -v  # Run integration test with verbose output
+# Integration test validates: fetch → my-team → quick-build workflow
 ```
 
 ### Code Quality
@@ -94,12 +93,9 @@ This is a Fantasy Premier League (FPL) recommendation system that combines:
    - `my_team.py`: Team analysis and management
    - `milp_team_manager.py`: MILP-based team management
 
-4. **User Interfaces**
-   - `app.py`: Streamlit GUI for interactive team selection
-   - `app_advanced.py`: Advanced GUI with additional analytics
-   - `run_gui.py`: GUI launcher with advanced mode support
-   - `src/main.py`: CLI interface with Click commands
-   - `fpl.py`: Entry point wrapper for CLI
+4. **CLI Interface**
+   - `fpl.py`: Main entry point for all commands
+   - `src/main.py`: CLI implementation with Click commands
 
 ### Data Flow
 1. FPL API → Player stats, fixtures, gameweek data
@@ -107,7 +103,7 @@ This is a Fantasy Premier League (FPL) recommendation system that combines:
 3. Data merger → Combined dataset with predictions
 4. Scorer model → Player ratings (rule-based, LSTM, or XGBoost)
 5. MILP optimizer → Optimal team selection
-6. GUI/CLI → User recommendations
+6. CLI → User recommendations
 
 ## Important Technical Details
 
@@ -137,13 +133,17 @@ This is a Fantasy Premier League (FPL) recommendation system that combines:
 - **FWD**: Goals (3.0x), xG (2.5x), goal_involvement (1.5x), threat (0.002x)
 
 ## File Organization
-- `teams/`: Saved team configurations (JSON format)
-- `cache/`: API response caching (24h TTL)
-- `data/`: SQLite database (fpl_data.db) and analysis outputs
-- `logs/`: Application logs (rotating, with timestamps)
-- `tests/`: Test files using pytest
+- `src/`: Source code (data fetching, models, strategies, CLI)
+  - `src/data/`: Data fetching and processing
+  - `src/models/`: ML models and training pipelines
+  - `src/features/`: Feature engineering utilities
 - `config/`: Configuration files (scoring_weights.json, xgboost_params.json)
-- `models/`: Trained ML models (lstm/, xgboost/, etc.)
+- `models/`: Trained ML model weights (lstm/, xgboost/)
+- `data/`: SQLite database (fpl_data.db) and data files
+- `tests/`: Integration test (test_integration.py)
+- `cache/`: API response caching (24h TTL)
+- `logs/`: Application logs (rotating, with timestamps)
+- `teams/`: Saved team configurations (JSON format)
 
 ## Environment Variables
 Required in `.env`:
