@@ -2738,24 +2738,115 @@ def v2_analyze(team_id, simulations):
         console.print(f"  {i}. {player.web_name}: {sim.expected_points*2:.1f} xPts as captain")
         console.print(f"     P(10+): {p_10_plus:.0f}% | P(20+): {p_20_plus:.0f}% {is_current}")
 
-    # Transfer suggestions
-    console.print(f"\n[bold cyan]TRANSFER TARGETS[/bold cyan]")
-    worst = min(
+    # =================================================================
+    # RECOMMENDED LINEUP SECTION
+    # =================================================================
+    console.print(f"\n[bold]{'='*60}[/bold]")
+    console.print(f"[bold cyan]RECOMMENDED LINEUP[/bold cyan]")
+    console.print(f"[bold]{'='*60}[/bold]")
+
+    # Build lineup - need to pick best 11 from 15
+    # Constraints: 1 GK, 3-5 DEF, 2-5 MID, 1-3 FWD
+    lineup_data = []
+    for pid in squad:
+        if pid in analysis.simulations and pid in players:
+            sim = analysis.simulations[pid]
+            player = players[pid]
+            lineup_data.append({
+                "id": pid,
+                "name": player.web_name,
+                "pos": player.position,
+                "xPts": sim.expected_points,
+                "is_captain": pid == captain_id
+            })
+
+    # Sort by position for selection
+    by_pos = {"GK": [], "DEF": [], "MID": [], "FWD": []}
+    for p in lineup_data:
+        by_pos[p["pos"]].append(p)
+
+    # Sort each position by xPts descending
+    for pos in by_pos:
+        by_pos[pos].sort(key=lambda x: x["xPts"], reverse=True)
+
+    # Pick best lineup using valid formation
+    # Try formations in order of preference based on player strength
+    formations = [
+        (3, 4, 3), (3, 5, 2), (4, 4, 2), (4, 3, 3), (4, 5, 1), (5, 4, 1), (5, 3, 2)
+    ]
+
+    best_lineup = None
+    best_formation = None
+    best_total = 0
+
+    for n_def, n_mid, n_fwd in formations:
+        if len(by_pos["DEF"]) >= n_def and len(by_pos["MID"]) >= n_mid and len(by_pos["FWD"]) >= n_fwd:
+            lineup = (
+                by_pos["GK"][:1] +
+                by_pos["DEF"][:n_def] +
+                by_pos["MID"][:n_mid] +
+                by_pos["FWD"][:n_fwd]
+            )
+            total = sum(p["xPts"] for p in lineup)
+            if total > best_total:
+                best_total = total
+                best_lineup = lineup
+                best_formation = f"{n_def}-{n_mid}-{n_fwd}"
+
+    if best_lineup:
+        console.print(f"\n[bold]Formation: {best_formation}[/bold]")
+        console.print(f"[bold green]Starting XI Total: {best_total:.1f} xPts[/bold green]")
+
+        # Display by position
+        starting_ids = {p["id"] for p in best_lineup}
+
+        console.print("\n[bold]Starting XI:[/bold]")
+        for pos in ["GK", "DEF", "MID", "FWD"]:
+            pos_players = [p for p in best_lineup if p["pos"] == pos]
+            if pos_players:
+                console.print(f"\n  [cyan]{pos}:[/cyan]")
+                for p in pos_players:
+                    cap_marker = " 👑" if p["is_captain"] else ""
+                    console.print(f"    {p['name']:<15} {p['xPts']:.1f} xPts{cap_marker}")
+
+        # Bench (remaining players sorted by xPts)
+        bench = [p for p in lineup_data if p["id"] not in starting_ids]
+        bench.sort(key=lambda x: x["xPts"], reverse=True)
+
+        console.print("\n[bold]Bench (auto-sub order):[/bold]")
+        for i, p in enumerate(bench, 1):
+            console.print(f"  {i}. {p['name']:<15} ({p['pos']}) {p['xPts']:.1f} xPts")
+
+    # =================================================================
+    # TRANSFER SUGGESTIONS
+    # =================================================================
+    console.print(f"\n[bold]{'='*60}[/bold]")
+    console.print(f"[bold cyan]TRANSFER TARGETS[/bold cyan]")
+    console.print(f"[bold]{'='*60}[/bold]")
+
+    # Sort squad by xPts to find weakest
+    squad_sorted = sorted(
         [(pid, squad_sims[pid].expected_points) for pid in squad if pid in squad_sims],
         key=lambda x: x[1]
     )
-    worst_player = players[worst[0]]
-    console.print(f"[yellow]Weakest:[/yellow] {worst_player.web_name} ({worst[1]:.1f} xPts)")
 
-    # Best replacement
+    console.print(f"\n[yellow]Weakest 3 players:[/yellow]")
+    for pid, xpts in squad_sorted[:3]:
+        player = players[pid]
+        console.print(f"  • {player.web_name} ({player.position}) - {xpts:.1f} xPts")
+
+    # Best replacements for weakest player
+    worst_player = players[squad_sorted[0][0]]
     targets = analysis.top_picks[
         (analysis.top_picks["position"] == worst_player.position) &
         (~analysis.top_picks["player_id"].isin(squad))
     ].head(3)
 
-    console.print(f"\n[green]Replacements for {worst_player.position}:[/green]")
+    console.print(f"\n[green]Top {worst_player.position} replacements:[/green]")
     for _, t in targets.iterrows():
         console.print(f"  • {t['name']} ({t['team']}) £{t['price']:.1f}m - {t['xPts']:.1f} xPts")
+
+    console.print(f"\n[dim]Run 'uv run fpl.py v2-transfers {team_id}' for full transfer plan[/dim]")
 
 
 @cli.command(name="v2-deep")
@@ -2900,7 +2991,8 @@ def v2_captain(team_id, simulations):
 @cli.command(name="v2-transfers")
 @click.argument("team_id", type=int)
 @click.option("--simulations", "-s", type=int, default=15000, help="Number of simulations")
-def v2_transfers(team_id, simulations):
+@click.option("--num-transfers", "-n", type=int, default=5, help="Number of transfer suggestions")
+def v2_transfers(team_id, simulations, num_transfers):
     """[V2] Transfer suggestions for your team"""
     if not V2_AVAILABLE:
         console.print("[red]V2 system not available. Check imports.[/red]")
@@ -2908,7 +3000,7 @@ def v2_transfers(team_id, simulations):
 
     import requests
 
-    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Transfer Targets[/bold cyan]"))
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Transfer Planner[/bold cyan]"))
 
     # Get current gameweek
     bootstrap = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/").json()
@@ -2925,29 +3017,91 @@ def v2_transfers(team_id, simulations):
     analysis = orchestrator.analyze_gameweek()
     players = orchestrator.data_loader.players
 
-    # Find weakest players by position
-    squad_sims = {pid: analysis.simulations[pid] for pid in squad if pid in analysis.simulations}
+    # Get all squad players with xPts
+    squad_data = []
+    for pid in squad:
+        if pid in analysis.simulations and pid in players:
+            sim = analysis.simulations[pid]
+            player = players[pid]
+            squad_data.append({
+                "id": pid,
+                "name": player.web_name,
+                "pos": player.position,
+                "price": player.price,
+                "xPts": sim.expected_points
+            })
 
-    console.print(f"\n[bold]Weakest Players by Position:[/bold]")
-    for pos in ["GK", "DEF", "MID", "FWD"]:
-        pos_players = [(pid, sim) for pid, sim in squad_sims.items()
-                       if players[pid].position == pos]
-        if pos_players:
-            worst = min(pos_players, key=lambda x: x[1].expected_points)
-            player = players[worst[0]]
-            console.print(f"  {pos}: {player.web_name} ({worst[1].expected_points:.1f} xPts)")
+    # Sort by xPts (worst first)
+    squad_data.sort(key=lambda x: x["xPts"])
 
-    # Show top targets by position
-    console.print(f"\n[bold green]Top Transfer Targets:[/bold green]")
-    for pos in ["GK", "DEF", "MID", "FWD"]:
+    # Show bottom N weakest players
+    console.print(f"\n[bold red]YOUR {num_transfers} WEAKEST PLAYERS:[/bold red]")
+
+    table = Table()
+    table.add_column("Rank", style="dim")
+    table.add_column("Out", style="red")
+    table.add_column("Pos")
+    table.add_column("xPts", justify="right")
+    table.add_column("→", style="dim")
+    table.add_column("In", style="green")
+    table.add_column("xPts", justify="right", style="green")
+    table.add_column("Price", justify="right")
+    table.add_column("Gain", justify="right", style="cyan")
+
+    total_gain = 0
+    already_recommended = set()  # Track players we've already recommended
+
+    for i, weak in enumerate(squad_data[:num_transfers], 1):
+        # Find best replacement not in squad AND not already recommended
+        targets = analysis.top_picks[
+            (analysis.top_picks["position"] == weak["pos"]) &
+            (~analysis.top_picks["player_id"].isin(squad)) &
+            (~analysis.top_picks["player_id"].isin(already_recommended))
+        ]
+
+        if not targets.empty:
+            best = targets.iloc[0]
+            gain = best["xPts"] - weak["xPts"]
+            total_gain += gain
+            already_recommended.add(best["player_id"])
+            table.add_row(
+                str(i),
+                weak["name"],
+                weak["pos"],
+                f"{weak['xPts']:.1f}",
+                "→",
+                best["name"],
+                f"{best['xPts']:.1f}",
+                f"£{best['price']:.1f}m",
+                f"+{gain:.1f}"
+            )
+        else:
+            table.add_row(
+                str(i),
+                weak["name"],
+                weak["pos"],
+                f"{weak['xPts']:.1f}",
+                "→",
+                "No target",
+                "-",
+                "-",
+                "-"
+            )
+
+    console.print(table)
+    console.print(f"\n[bold cyan]Total xPts gain this GW: +{total_gain:.1f}[/bold cyan]")
+
+    # Show top targets by position for more options
+    console.print(f"\n[bold]Alternative Targets by Position:[/bold]")
+    for pos in ["DEF", "MID", "FWD"]:
         targets = analysis.top_picks[
             (analysis.top_picks["position"] == pos) &
             (~analysis.top_picks["player_id"].isin(squad))
-        ].head(3)
+        ].head(5)
 
         console.print(f"\n[cyan]{pos}:[/cyan]")
         for _, t in targets.iterrows():
-            console.print(f"  • {t['name']} ({t['team']}) £{t['price']:.1f}m - {t['xPts']:.1f} xPts")
+            console.print(f"  • {t['name']:<15} £{t['price']:.1f}m - {t['xPts']:.1f} xPts")
 
 
 def main():
