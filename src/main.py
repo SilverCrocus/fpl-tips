@@ -2628,17 +2628,18 @@ def v2_quick(simulations):
 @cli.command(name="v2-analyze")
 @click.argument("team_id", type=int)
 @click.option("--simulations", "-s", type=int, default=20000, help="Number of simulations")
-def v2_analyze(team_id, simulations):
-    """[V2] Full analysis for your FPL team with Monte Carlo simulation"""
+@click.option("--num-transfers", "-n", type=int, default=5, help="Number of transfers to recommend")
+def v2_analyze(team_id, simulations, num_transfers):
+    """[V2] Weekly all-in-one: transfers → lineup → captain recommendation"""
     if not V2_AVAILABLE:
         console.print("[red]V2 system not available. Check imports.[/red]")
         return
 
     import requests
+    import numpy as np
 
-    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Team Analysis[/bold cyan]"))
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Weekly Analysis[/bold cyan]"))
     console.print(f"[dim]Team ID: {team_id}[/dim]")
-    console.print(f"[dim]Running {simulations:,} Monte Carlo simulations...[/dim]")
 
     # Get current gameweek
     bootstrap = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/").json()
@@ -2653,12 +2654,12 @@ def v2_analyze(team_id, simulations):
 
     picks = picks_response.json()
     squad = [p["element"] for p in picks["picks"]]
-    captain_id = next((p["element"] for p in picks["picks"] if p["is_captain"]), squad[0])
 
     # Get team info
     entry_url = f"https://fantasy.premierleague.com/api/entry/{team_id}/"
     entry = requests.get(entry_url).json()
     console.print(f"[green]✓[/green] Team: {entry.get('name', 'Unknown')}")
+    console.print(f"[dim]Running {simulations:,} Monte Carlo simulations...[/dim]")
 
     # Run analysis
     orchestrator = FPLOrchestrator(n_simulations=simulations)
@@ -2674,81 +2675,97 @@ def v2_analyze(team_id, simulations):
 
     players = orchestrator.data_loader.players
 
-    # Display squad analysis
+    # =================================================================
+    # SECTION 1: TRANSFERS TO MAKE
+    # =================================================================
     console.print(f"\n[bold]{'='*60}[/bold]")
-    console.print(f"[bold cyan]YOUR SQUAD - GW{analysis.gameweek}[/bold cyan]")
+    console.print(f"[bold cyan]TRANSFERS TO MAKE - GW{analysis.gameweek}[/bold cyan]")
     console.print(f"[bold]{'='*60}[/bold]")
 
+    # Get squad data with xPts
     squad_data = []
     for pid in squad:
         if pid in analysis.simulations and pid in players:
             sim = analysis.simulations[pid]
             player = players[pid]
-            is_cap = "👑" if pid == captain_id else "  "
             squad_data.append({
-                "cap": is_cap,
+                "id": pid,
                 "name": player.web_name,
                 "pos": player.position,
-                "xPts": sim.expected_points,
-                "floor": sim.floor_10,
-                "ceiling": sim.ceiling_90,
-                "haul": sim.p_haul * 100
+                "price": player.price,
+                "xPts": sim.expected_points
             })
 
-    # Sort by position then xPts
-    pos_order = {"GK": 0, "DEF": 1, "MID": 2, "FWD": 3}
-    squad_data.sort(key=lambda x: (pos_order.get(x["pos"], 4), -x["xPts"]))
+    # Sort by xPts (worst first)
+    squad_data.sort(key=lambda x: x["xPts"])
 
-    # Create table
-    table = Table(title="Squad Analysis")
-    table.add_column("", style="yellow", width=2)
-    table.add_column("Player", style="cyan")
-    table.add_column("Pos", justify="center")
+    # Build transfer recommendations
+    transfers = []
+    already_recommended = set()
+    post_transfer_squad = list(squad)  # Copy of squad to modify
+
+    table = Table(title=f"Recommended Transfers ({num_transfers})")
+    table.add_column("", style="dim", width=3)
+    table.add_column("Out", style="red")
+    table.add_column("Pos")
+    table.add_column("xPts", justify="right")
+    table.add_column("→", style="dim")
+    table.add_column("In", style="green")
     table.add_column("xPts", justify="right", style="green")
-    table.add_column("Floor", justify="right")
-    table.add_column("Ceiling", justify="right")
-    table.add_column("Haul%", justify="right")
+    table.add_column("Price", justify="right")
 
-    for p in squad_data:
-        table.add_row(
-            p["cap"],
-            p["name"],
-            p["pos"],
-            f"{p['xPts']:.1f}",
-            f"{p['floor']:.0f}",
-            f"{p['ceiling']:.0f}",
-            f"{p['haul']:.0f}%"
-        )
+    total_gain = 0
+    for i, weak in enumerate(squad_data[:num_transfers], 1):
+        # Find best replacement not in squad AND not already recommended
+        targets = analysis.top_picks[
+            (analysis.top_picks["position"] == weak["pos"]) &
+            (~analysis.top_picks["player_id"].isin(squad)) &
+            (~analysis.top_picks["player_id"].isin(already_recommended))
+        ]
+
+        if not targets.empty:
+            best = targets.iloc[0]
+            gain = best["xPts"] - weak["xPts"]
+            total_gain += gain
+            already_recommended.add(best["player_id"])
+
+            # Update post-transfer squad
+            post_transfer_squad.remove(weak["id"])
+            post_transfer_squad.append(best["player_id"])
+
+            transfers.append({
+                "out_id": weak["id"],
+                "out_name": weak["name"],
+                "in_id": best["player_id"],
+                "in_name": best["name"],
+                "in_xPts": best["xPts"],
+                "pos": weak["pos"]
+            })
+
+            table.add_row(
+                str(i),
+                weak["name"],
+                weak["pos"],
+                f"{weak['xPts']:.1f}",
+                "→",
+                best["name"],
+                f"{best['xPts']:.1f}",
+                f"£{best['price']:.1f}m"
+            )
 
     console.print(table)
-
-    # Captain recommendation
-    console.print(f"\n[bold cyan]CAPTAIN ANALYSIS[/bold cyan]")
-    squad_sims = {pid: analysis.simulations[pid] for pid in squad if pid in analysis.simulations}
-    top_caps = sorted(squad_sims.items(), key=lambda x: x[1].expected_points, reverse=True)[:3]
-
-    for i, (pid, sim) in enumerate(top_caps, 1):
-        player = players[pid]
-        dist = sim.points_distribution * 2  # Captain doubles points
-        import numpy as np
-        p_10_plus = np.mean(dist >= 10) * 100
-        p_20_plus = np.mean(dist >= 20) * 100
-
-        is_current = "← current" if pid == captain_id else ""
-        console.print(f"  {i}. {player.web_name}: {sim.expected_points*2:.1f} xPts as captain")
-        console.print(f"     P(10+): {p_10_plus:.0f}% | P(20+): {p_20_plus:.0f}% {is_current}")
+    console.print(f"[bold cyan]Total xPts gain: +{total_gain:.1f}[/bold cyan]")
 
     # =================================================================
-    # RECOMMENDED LINEUP SECTION
+    # SECTION 2: POST-TRANSFER LINEUP
     # =================================================================
     console.print(f"\n[bold]{'='*60}[/bold]")
-    console.print(f"[bold cyan]RECOMMENDED LINEUP[/bold cyan]")
+    console.print(f"[bold cyan]YOUR LINEUP (after transfers)[/bold cyan]")
     console.print(f"[bold]{'='*60}[/bold]")
 
-    # Build lineup - need to pick best 11 from 15
-    # Constraints: 1 GK, 3-5 DEF, 2-5 MID, 1-3 FWD
+    # Build lineup data for post-transfer squad
     lineup_data = []
-    for pid in squad:
+    for pid in post_transfer_squad:
         if pid in analysis.simulations and pid in players:
             sim = analysis.simulations[pid]
             player = players[pid]
@@ -2756,8 +2773,7 @@ def v2_analyze(team_id, simulations):
                 "id": pid,
                 "name": player.web_name,
                 "pos": player.position,
-                "xPts": sim.expected_points,
-                "is_captain": pid == captain_id
+                "xPts": sim.expected_points
             })
 
     # Sort by position for selection
@@ -2770,7 +2786,6 @@ def v2_analyze(team_id, simulations):
         by_pos[pos].sort(key=lambda x: x["xPts"], reverse=True)
 
     # Pick best lineup using valid formation
-    # Try formations in order of preference based on player strength
     formations = [
         (3, 4, 3), (3, 5, 2), (4, 4, 2), (4, 3, 3), (4, 5, 1), (5, 4, 1), (5, 3, 2)
     ]
@@ -2797,56 +2812,119 @@ def v2_analyze(team_id, simulations):
         console.print(f"\n[bold]Formation: {best_formation}[/bold]")
         console.print(f"[bold green]Starting XI Total: {best_total:.1f} xPts[/bold green]")
 
-        # Display by position
         starting_ids = {p["id"] for p in best_lineup}
 
         console.print("\n[bold]Starting XI:[/bold]")
         for pos in ["GK", "DEF", "MID", "FWD"]:
             pos_players = [p for p in best_lineup if p["pos"] == pos]
             if pos_players:
-                console.print(f"\n  [cyan]{pos}:[/cyan]")
-                for p in pos_players:
-                    cap_marker = " 👑" if p["is_captain"] else ""
-                    console.print(f"    {p['name']:<15} {p['xPts']:.1f} xPts{cap_marker}")
+                names = ", ".join([p["name"] for p in pos_players])
+                console.print(f"  [cyan]{pos}:[/cyan] {names}")
 
-        # Bench (remaining players sorted by xPts)
+        # Bench
         bench = [p for p in lineup_data if p["id"] not in starting_ids]
         bench.sort(key=lambda x: x["xPts"], reverse=True)
 
-        console.print("\n[bold]Bench (auto-sub order):[/bold]")
-        for i, p in enumerate(bench, 1):
-            console.print(f"  {i}. {p['name']:<15} ({p['pos']}) {p['xPts']:.1f} xPts")
+        console.print("\n[bold]Bench:[/bold]")
+        bench_names = ", ".join([f"{p['name']} ({p['pos']})" for p in bench])
+        console.print(f"  {bench_names}")
 
     # =================================================================
-    # TRANSFER SUGGESTIONS
+    # SECTION 3: CAPTAIN RECOMMENDATION
     # =================================================================
     console.print(f"\n[bold]{'='*60}[/bold]")
-    console.print(f"[bold cyan]TRANSFER TARGETS[/bold cyan]")
+    console.print(f"[bold cyan]CAPTAIN[/bold cyan]")
     console.print(f"[bold]{'='*60}[/bold]")
 
-    # Sort squad by xPts to find weakest
-    squad_sorted = sorted(
-        [(pid, squad_sims[pid].expected_points) for pid in squad if pid in squad_sims],
-        key=lambda x: x[1]
-    )
+    # Get top captain candidates from post-transfer squad (starting XI only)
+    if best_lineup:
+        cap_candidates = sorted(best_lineup, key=lambda x: x["xPts"], reverse=True)[:3]
+    else:
+        cap_candidates = sorted(lineup_data, key=lambda x: x["xPts"], reverse=True)[:3]
 
-    console.print(f"\n[yellow]Weakest 3 players:[/yellow]")
-    for pid, xpts in squad_sorted[:3]:
-        player = players[pid]
-        console.print(f"  • {player.web_name} ({player.position}) - {xpts:.1f} xPts")
+    # Check if captain choice is close (within 0.5 xPts)
+    captain_is_close = False
+    if len(cap_candidates) >= 2:
+        diff = cap_candidates[0]["xPts"] - cap_candidates[1]["xPts"]
+        captain_is_close = diff < 0.5
 
-    # Best replacements for weakest player
-    worst_player = players[squad_sorted[0][0]]
-    targets = analysis.top_picks[
-        (analysis.top_picks["position"] == worst_player.position) &
-        (~analysis.top_picks["player_id"].isin(squad))
-    ].head(3)
+    if captain_is_close:
+        console.print(f"\n[yellow]⚠ Captain choice is close! Running deep analysis (50k sims)...[/yellow]")
 
-    console.print(f"\n[green]Top {worst_player.position} replacements:[/green]")
-    for _, t in targets.iterrows():
-        console.print(f"  • {t['name']} ({t['team']}) £{t['price']:.1f}m - {t['xPts']:.1f} xPts")
+        # Run deep analysis
+        deep_orchestrator = FPLOrchestrator(n_simulations=50000)
+        deep_orchestrator.initialize()
+        deep_analysis = deep_orchestrator.analyze_gameweek()
 
-    console.print(f"\n[dim]Run 'uv run fpl.py v2-transfers {team_id}' for full transfer plan[/dim]")
+        # Get top 2 candidates
+        top2_ids = [c["id"] for c in cap_candidates[:2]]
+
+        console.print(f"\n[bold]Deep Captain Analysis (50,000 simulations):[/bold]")
+
+        # Count wins
+        n_sims = 50000
+        distributions = {}
+        for pid in top2_ids:
+            if pid in deep_analysis.simulations:
+                distributions[pid] = deep_analysis.simulations[pid].points_distribution * 2
+
+        win_counts = {pid: 0 for pid in top2_ids}
+        for i in range(n_sims):
+            scores = {pid: distributions[pid][i] for pid in top2_ids if pid in distributions}
+            if scores:
+                best_pid = max(scores.items(), key=lambda x: x[1])[0]
+                win_counts[best_pid] += 1
+
+        for pid in top2_ids:
+            if pid in deep_analysis.simulations:
+                sim = deep_analysis.simulations[pid]
+                player = players[pid]
+                win_pct = win_counts[pid] / n_sims * 100
+                dist = sim.points_distribution * 2
+                p_10 = np.mean(dist >= 10) * 100
+                p_15 = np.mean(dist >= 15) * 100
+                p_20 = np.mean(dist >= 20) * 100
+
+                console.print(f"\n  [cyan]{player.web_name}[/cyan]")
+                console.print(f"    Wins {win_pct:.1f}% of simulations")
+                console.print(f"    xPts (2x): {sim.expected_points*2:.1f}")
+                console.print(f"    P(10+): {p_10:.0f}% | P(15+): {p_15:.0f}% | P(20+): {p_20:.0f}%")
+
+        # Recommendation
+        best_wins_pid = max(win_counts.items(), key=lambda x: x[1])[0]
+        best_ev_pid = top2_ids[0]
+
+        if best_wins_pid == best_ev_pid:
+            console.print(f"\n[bold green]👑 CAPTAIN: {players[best_ev_pid].web_name}[/bold green]")
+            console.print(f"   Highest EV and wins most simulations")
+        else:
+            console.print(f"\n[bold yellow]Split decision:[/bold yellow]")
+            console.print(f"  • Safe: [green]{players[best_ev_pid].web_name}[/green] (highest EV)")
+            console.print(f"  • Ceiling: [cyan]{players[best_wins_pid].web_name}[/cyan] (wins most sims)")
+    else:
+        # Clear captain choice
+        best_cap = cap_candidates[0]
+        sim = analysis.simulations[best_cap["id"]]
+        dist = sim.points_distribution * 2
+        p_10 = np.mean(dist >= 10) * 100
+        p_20 = np.mean(dist >= 20) * 100
+
+        console.print(f"\n[bold green]👑 CAPTAIN: {best_cap['name']}[/bold green]")
+        console.print(f"   xPts (2x): {best_cap['xPts']*2:.1f}")
+        console.print(f"   P(10+): {p_10:.0f}% | P(20+): {p_20:.0f}%")
+
+        if len(cap_candidates) >= 2:
+            vc = cap_candidates[1]
+            console.print(f"\n[bold]Vice Captain: {vc['name']}[/bold]")
+
+    # Summary
+    console.print(f"\n[bold]{'='*60}[/bold]")
+    console.print(f"[bold green]SUMMARY[/bold green]")
+    console.print(f"[bold]{'='*60}[/bold]")
+    console.print(f"  1. Make {len(transfers)} transfers (gain +{total_gain:.1f} xPts)")
+    console.print(f"  2. Set lineup: {best_formation}")
+    console.print(f"  3. Captain: {cap_candidates[0]['name'] if cap_candidates else 'N/A'}")
+    console.print(f"\n[dim]Done! You're ready for GW{analysis.gameweek}.[/dim]")
 
 
 @cli.command(name="v2-deep")
