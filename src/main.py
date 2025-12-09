@@ -187,7 +187,7 @@ async def fetch_data(gameweek):
 
     unified_data = merger.create_unified_dataset(
         players_df,
-        player_odds if not player_odds.empty else None,
+        player_odds if player_odds is not None and not player_odds.empty else None,
         clean_sheet_data,  # Clean sheet data (new parameter)
         None,  # Elo data would go here
         extended_fixtures_df,  # Pass fixtures data
