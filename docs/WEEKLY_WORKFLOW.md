@@ -1,45 +1,72 @@
 # FPL Tips v2 - Weekly Workflow
 
-Simple commands to run each week before the FPL deadline.
+One command. That's it.
 
-## Quick Reference
+## Your Weekly Command
 
 ```bash
-# Your team ID
-TEAM_ID=7954125
-
-# Fetch latest data (refreshes API data)
-uv run fpl.py v2-fetch
-
-# Quick analysis (1 minute)
-uv run fpl.py v2-quick
-
-# Full analysis with your team (3 minutes)
-uv run fpl.py v2-analyze $TEAM_ID
-
-# Deep analysis (5 minutes, 50k sims)
-uv run fpl.py v2-deep $TEAM_ID
+uv run fpl.py v2-analyze 7954125
 ```
 
-## Weekly Schedule
+This gives you everything:
+1. **Transfers to make** (5 recommended)
+2. **Post-transfer lineup** (best formation)
+3. **Captain pick** (auto-runs deep analysis if close)
+4. **Summary** - ready for the gameweek
 
-### Thursday/Friday (After press conferences)
-```bash
-# 1. Refresh data and check for injury news
-uv run fpl.py v2-fetch
-uv run fpl.py v2-quick
+## What You'll See
 
-# 2. Get captain recommendations
-uv run fpl.py v2-captain $TEAM_ID
+```
+============================================================
+TRANSFERS TO MAKE - GW15
+============================================================
+┃ Out      ┃ → ┃ In        ┃ xPts ┃ Price ┃
+│ Hartman  │ → │ J.Timber  │  4.5 │ £6.5m │
+│ Rodon    │ → │ Keane     │  4.4 │ £4.6m │
+│ ...      │   │ ...       │      │       │
 
-# 3. Check transfer targets
-uv run fpl.py v2-transfers $TEAM_ID
+Total xPts gain: +13.1
+
+============================================================
+YOUR LINEUP (after transfers)
+============================================================
+Formation: 4-3-3
+Starting XI: 57.3 xPts
+
+  DEF: J.Timber, Keane, Van de Ven, Tarkowski
+  MID: B.Fernandes, Mbeumo, Ndiaye
+  FWD: Haaland, Welbeck, Thiago
+
+Bench: Rice, Roefs, Muñoz, Tavernier
+
+============================================================
+CAPTAIN
+============================================================
+⚠ Captain choice is close! Running deep analysis (50k sims)...
+
+  Haaland: Wins 53.4% of simulations
+  B.Fernandes: Wins 46.6% of simulations
+
+👑 CAPTAIN: Haaland
+
+============================================================
+SUMMARY
+============================================================
+  1. Make 5 transfers (gain +13.1 xPts)
+  2. Set lineup: 4-3-3
+  3. Captain: Haaland
+
+Done! You're ready for GW15.
 ```
 
-### Saturday (Before deadline)
+## Options
+
 ```bash
-# Full deep analysis with 50k simulations
-uv run fpl.py v2-deep $TEAM_ID
+# Fewer transfers (e.g., only 2 free transfers available)
+uv run fpl.py v2-analyze 7954125 -n 2
+
+# More simulations for accuracy
+uv run fpl.py v2-analyze 7954125 -s 30000
 ```
 
 ---
