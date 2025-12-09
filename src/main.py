@@ -36,6 +36,14 @@ from src.models.lstm_scorer import LSTMScorer, HybridScorer
 from src.models.train_lstm import LSTMTrainer
 from src.models.xgboost_scorer import XGBoostScorer
 
+# V2 imports (Monte Carlo system)
+try:
+    from src.v2 import FPLOrchestrator
+    from src.v2.optimizer import CaptainSelector
+    V2_AVAILABLE = True
+except ImportError:
+    V2_AVAILABLE = False
+
 # Setup
 load_dotenv()
 console = Console()
@@ -2569,6 +2577,377 @@ def train_xgboost(data_path, model_dir, positions):
     console.print("\nYou can now use XGBoost scoring with:")
     console.print("  [cyan]python -m src.main recommend --scorer xgboost[/cyan]")
     console.print("  [cyan]python -m src.main my-team --scorer xgboost[/cyan]")
+
+
+# =============================================================================
+# V2 Monte Carlo Commands
+# =============================================================================
+
+@cli.command(name="v2-fetch")
+def v2_fetch():
+    """[V2] Fetch latest FPL data and train Dixon-Coles model"""
+    if not V2_AVAILABLE:
+        console.print("[red]V2 system not available. Check imports.[/red]")
+        return
+
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Data Fetch[/bold cyan]"))
+
+    with console.status("[bold green]Fetching data and training models..."):
+        orchestrator = FPLOrchestrator(n_simulations=1000)
+        orchestrator.initialize(force_refresh=True)
+
+    console.print("[green]✓[/green] Data fetched and models initialized")
+    console.print(f"[dim]Players loaded: {len(orchestrator.data_loader.players)}[/dim]")
+    console.print(f"[dim]Teams loaded: {len(orchestrator.data_loader.teams)}[/dim]")
+
+
+@cli.command(name="v2-quick")
+@click.option("--simulations", "-s", type=int, default=10000, help="Number of simulations")
+def v2_quick(simulations):
+    """[V2] Quick analysis with Monte Carlo simulation (top picks only)"""
+    if not V2_AVAILABLE:
+        console.print("[red]V2 system not available. Check imports.[/red]")
+        return
+
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Quick Analysis[/bold cyan]"))
+    console.print(f"[dim]Running {simulations:,} Monte Carlo simulations...[/dim]")
+
+    orchestrator = FPLOrchestrator(n_simulations=simulations)
+    orchestrator.initialize()
+
+    try:
+        analysis = orchestrator.analyze_gameweek()
+        orchestrator.print_summary(analysis)
+    except ValueError as e:
+        if "No fixtures" in str(e):
+            console.print("[yellow]No fixtures found for current gameweek[/yellow]")
+        else:
+            raise
+
+
+@cli.command(name="v2-analyze")
+@click.argument("team_id", type=int)
+@click.option("--simulations", "-s", type=int, default=20000, help="Number of simulations")
+def v2_analyze(team_id, simulations):
+    """[V2] Full analysis for your FPL team with Monte Carlo simulation"""
+    if not V2_AVAILABLE:
+        console.print("[red]V2 system not available. Check imports.[/red]")
+        return
+
+    import requests
+
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Team Analysis[/bold cyan]"))
+    console.print(f"[dim]Team ID: {team_id}[/dim]")
+    console.print(f"[dim]Running {simulations:,} Monte Carlo simulations...[/dim]")
+
+    # Get current gameweek
+    bootstrap = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/").json()
+    current_gw = next((e["id"] for e in bootstrap["events"] if e["is_current"]), 1)
+
+    # Get team picks
+    picks_url = f"https://fantasy.premierleague.com/api/entry/{team_id}/event/{current_gw}/picks/"
+    picks_response = requests.get(picks_url)
+    if picks_response.status_code != 200:
+        console.print(f"[red]Could not fetch team {team_id}. Check if the team exists and is public.[/red]")
+        return
+
+    picks = picks_response.json()
+    squad = [p["element"] for p in picks["picks"]]
+    captain_id = next((p["element"] for p in picks["picks"] if p["is_captain"]), squad[0])
+
+    # Get team info
+    entry_url = f"https://fantasy.premierleague.com/api/entry/{team_id}/"
+    entry = requests.get(entry_url).json()
+    console.print(f"[green]✓[/green] Team: {entry.get('name', 'Unknown')}")
+
+    # Run analysis
+    orchestrator = FPLOrchestrator(n_simulations=simulations)
+    orchestrator.initialize()
+
+    try:
+        analysis = orchestrator.analyze_gameweek()
+    except ValueError as e:
+        if "No fixtures" in str(e):
+            console.print("[yellow]No fixtures found for current gameweek[/yellow]")
+            return
+        raise
+
+    players = orchestrator.data_loader.players
+
+    # Display squad analysis
+    console.print(f"\n[bold]{'='*60}[/bold]")
+    console.print(f"[bold cyan]YOUR SQUAD - GW{analysis.gameweek}[/bold cyan]")
+    console.print(f"[bold]{'='*60}[/bold]")
+
+    squad_data = []
+    for pid in squad:
+        if pid in analysis.simulations and pid in players:
+            sim = analysis.simulations[pid]
+            player = players[pid]
+            is_cap = "👑" if pid == captain_id else "  "
+            squad_data.append({
+                "cap": is_cap,
+                "name": player.web_name,
+                "pos": player.position,
+                "xPts": sim.expected_points,
+                "floor": sim.floor_10,
+                "ceiling": sim.ceiling_90,
+                "haul": sim.p_haul * 100
+            })
+
+    # Sort by position then xPts
+    pos_order = {"GK": 0, "DEF": 1, "MID": 2, "FWD": 3}
+    squad_data.sort(key=lambda x: (pos_order.get(x["pos"], 4), -x["xPts"]))
+
+    # Create table
+    table = Table(title="Squad Analysis")
+    table.add_column("", style="yellow", width=2)
+    table.add_column("Player", style="cyan")
+    table.add_column("Pos", justify="center")
+    table.add_column("xPts", justify="right", style="green")
+    table.add_column("Floor", justify="right")
+    table.add_column("Ceiling", justify="right")
+    table.add_column("Haul%", justify="right")
+
+    for p in squad_data:
+        table.add_row(
+            p["cap"],
+            p["name"],
+            p["pos"],
+            f"{p['xPts']:.1f}",
+            f"{p['floor']:.0f}",
+            f"{p['ceiling']:.0f}",
+            f"{p['haul']:.0f}%"
+        )
+
+    console.print(table)
+
+    # Captain recommendation
+    console.print(f"\n[bold cyan]CAPTAIN ANALYSIS[/bold cyan]")
+    squad_sims = {pid: analysis.simulations[pid] for pid in squad if pid in analysis.simulations}
+    top_caps = sorted(squad_sims.items(), key=lambda x: x[1].expected_points, reverse=True)[:3]
+
+    for i, (pid, sim) in enumerate(top_caps, 1):
+        player = players[pid]
+        dist = sim.points_distribution * 2  # Captain doubles points
+        import numpy as np
+        p_10_plus = np.mean(dist >= 10) * 100
+        p_20_plus = np.mean(dist >= 20) * 100
+
+        is_current = "← current" if pid == captain_id else ""
+        console.print(f"  {i}. {player.web_name}: {sim.expected_points*2:.1f} xPts as captain")
+        console.print(f"     P(10+): {p_10_plus:.0f}% | P(20+): {p_20_plus:.0f}% {is_current}")
+
+    # Transfer suggestions
+    console.print(f"\n[bold cyan]TRANSFER TARGETS[/bold cyan]")
+    worst = min(
+        [(pid, squad_sims[pid].expected_points) for pid in squad if pid in squad_sims],
+        key=lambda x: x[1]
+    )
+    worst_player = players[worst[0]]
+    console.print(f"[yellow]Weakest:[/yellow] {worst_player.web_name} ({worst[1]:.1f} xPts)")
+
+    # Best replacement
+    targets = analysis.top_picks[
+        (analysis.top_picks["position"] == worst_player.position) &
+        (~analysis.top_picks["player_id"].isin(squad))
+    ].head(3)
+
+    console.print(f"\n[green]Replacements for {worst_player.position}:[/green]")
+    for _, t in targets.iterrows():
+        console.print(f"  • {t['name']} ({t['team']}) £{t['price']:.1f}m - {t['xPts']:.1f} xPts")
+
+
+@cli.command(name="v2-deep")
+@click.argument("team_id", type=int)
+@click.option("--simulations", "-s", type=int, default=50000, help="Number of simulations")
+def v2_deep(team_id, simulations):
+    """[V2] Deep analysis with 50k simulations for captain decisions"""
+    if not V2_AVAILABLE:
+        console.print("[red]V2 system not available. Check imports.[/red]")
+        return
+
+    import requests
+    import numpy as np
+
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Deep Analysis[/bold cyan]"))
+    console.print(f"[dim]Team ID: {team_id}[/dim]")
+    console.print(f"[dim]Running {simulations:,} Monte Carlo simulations...[/dim]")
+    console.print("[dim]This may take a few minutes...[/dim]")
+
+    # Get current gameweek
+    bootstrap = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/").json()
+    current_gw = next((e["id"] for e in bootstrap["events"] if e["is_current"]), 1)
+
+    # Get team picks
+    picks_url = f"https://fantasy.premierleague.com/api/entry/{team_id}/event/{current_gw}/picks/"
+    picks_response = requests.get(picks_url)
+    if picks_response.status_code != 200:
+        console.print(f"[red]Could not fetch team {team_id}[/red]")
+        return
+
+    picks = picks_response.json()
+    squad = [p["element"] for p in picks["picks"]]
+    captain_id = next((p["element"] for p in picks["picks"] if p["is_captain"]), squad[0])
+
+    # Run deep analysis
+    orchestrator = FPLOrchestrator(n_simulations=simulations)
+    orchestrator.initialize()
+
+    try:
+        analysis = orchestrator.analyze_gameweek()
+    except ValueError as e:
+        if "No fixtures" in str(e):
+            console.print("[yellow]No fixtures found for current gameweek[/yellow]")
+            return
+        raise
+
+    players = orchestrator.data_loader.players
+
+    # Deep captain analysis
+    console.print(f"\n[bold]{'='*60}[/bold]")
+    console.print(f"[bold cyan]DEEP CAPTAIN ANALYSIS - GW{analysis.gameweek}[/bold cyan]")
+    console.print(f"[bold]{'='*60}[/bold]")
+
+    squad_sims = {pid: analysis.simulations[pid] for pid in squad if pid in analysis.simulations}
+    top_caps = sorted(squad_sims.items(), key=lambda x: x[1].expected_points, reverse=True)[:5]
+
+    # Simulation win rates
+    console.print(f"\n[bold]Simulation Win Rates ({simulations:,} sims):[/bold]")
+
+    # Count wins for each player
+    n_sims = simulations
+    win_counts = {pid: 0 for pid, _ in top_caps}
+
+    # Get distributions
+    distributions = {pid: sim.points_distribution * 2 for pid, sim in top_caps}
+
+    for i in range(n_sims):
+        best_pid = max(top_caps, key=lambda x: distributions[x[0]][i])[0]
+        win_counts[best_pid] += 1
+
+    for pid, sim in top_caps:
+        player = players[pid]
+        win_pct = win_counts[pid] / n_sims * 100
+        dist = distributions[pid]
+        p_10 = np.mean(dist >= 10) * 100
+        p_15 = np.mean(dist >= 15) * 100
+        p_20 = np.mean(dist >= 20) * 100
+
+        is_current = " 👑" if pid == captain_id else ""
+        console.print(f"\n  [cyan]{player.web_name}[/cyan]{is_current}")
+        console.print(f"    Wins {win_pct:.1f}% of simulations")
+        console.print(f"    xPts (2x): {sim.expected_points*2:.1f}")
+        console.print(f"    P(10+): {p_10:.0f}% | P(15+): {p_15:.0f}% | P(20+): {p_20:.0f}%")
+
+    # Recommendation
+    best_ev = top_caps[0]
+    best_wins = max(win_counts.items(), key=lambda x: x[1])
+
+    console.print(f"\n[bold green]RECOMMENDATION:[/bold green]")
+    if best_ev[0] == best_wins[0]:
+        player = players[best_ev[0]]
+        console.print(f"  {player.web_name} - Clear captain choice")
+        console.print(f"  Highest EV and wins most simulations")
+    else:
+        ev_player = players[best_ev[0]]
+        wins_player = players[best_wins[0]]
+        console.print(f"  [yellow]Split decision:[/yellow]")
+        console.print(f"  • Safe pick: {ev_player.web_name} (highest expected value)")
+        console.print(f"  • Ceiling pick: {wins_player.web_name} (wins most simulations)")
+
+
+@cli.command(name="v2-captain")
+@click.argument("team_id", type=int)
+@click.option("--simulations", "-s", type=int, default=20000, help="Number of simulations")
+def v2_captain(team_id, simulations):
+    """[V2] Captain recommendation for your team"""
+    if not V2_AVAILABLE:
+        console.print("[red]V2 system not available. Check imports.[/red]")
+        return
+
+    import requests
+    import numpy as np
+
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Captain Selector[/bold cyan]"))
+
+    # Get current gameweek
+    bootstrap = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/").json()
+    current_gw = next((e["id"] for e in bootstrap["events"] if e["is_current"]), 1)
+
+    # Get team picks
+    picks_url = f"https://fantasy.premierleague.com/api/entry/{team_id}/event/{current_gw}/picks/"
+    picks = requests.get(picks_url).json()
+    squad = [p["element"] for p in picks["picks"]]
+
+    # Run analysis
+    orchestrator = FPLOrchestrator(n_simulations=simulations)
+    orchestrator.initialize()
+    analysis = orchestrator.analyze_gameweek()
+    players = orchestrator.data_loader.players
+
+    # Get captain recommendation
+    squad_in_analysis = [p for p in squad if p in analysis.simulations]
+    selector = CaptainSelector(mode="expected")
+    rec = selector.select(squad_in_analysis, analysis.simulations)
+
+    console.print(f"\n[bold green]Captain: {rec.captain_name}[/bold green]")
+    console.print(f"  Expected points (2x): {rec.captain_xpts:.1f}")
+    console.print(f"\n[bold]Vice Captain: {rec.vice_captain_name}[/bold]")
+    console.print(f"\n[dim]Reasoning: {rec.reasoning}[/dim]")
+
+
+@cli.command(name="v2-transfers")
+@click.argument("team_id", type=int)
+@click.option("--simulations", "-s", type=int, default=15000, help="Number of simulations")
+def v2_transfers(team_id, simulations):
+    """[V2] Transfer suggestions for your team"""
+    if not V2_AVAILABLE:
+        console.print("[red]V2 system not available. Check imports.[/red]")
+        return
+
+    import requests
+
+    console.print(Panel.fit("[bold cyan]FPL Tips v2 - Transfer Targets[/bold cyan]"))
+
+    # Get current gameweek
+    bootstrap = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/").json()
+    current_gw = next((e["id"] for e in bootstrap["events"] if e["is_current"]), 1)
+
+    # Get team picks
+    picks_url = f"https://fantasy.premierleague.com/api/entry/{team_id}/event/{current_gw}/picks/"
+    picks = requests.get(picks_url).json()
+    squad = [p["element"] for p in picks["picks"]]
+
+    # Run analysis
+    orchestrator = FPLOrchestrator(n_simulations=simulations)
+    orchestrator.initialize()
+    analysis = orchestrator.analyze_gameweek()
+    players = orchestrator.data_loader.players
+
+    # Find weakest players by position
+    squad_sims = {pid: analysis.simulations[pid] for pid in squad if pid in analysis.simulations}
+
+    console.print(f"\n[bold]Weakest Players by Position:[/bold]")
+    for pos in ["GK", "DEF", "MID", "FWD"]:
+        pos_players = [(pid, sim) for pid, sim in squad_sims.items()
+                       if players[pid].position == pos]
+        if pos_players:
+            worst = min(pos_players, key=lambda x: x[1].expected_points)
+            player = players[worst[0]]
+            console.print(f"  {pos}: {player.web_name} ({worst[1].expected_points:.1f} xPts)")
+
+    # Show top targets by position
+    console.print(f"\n[bold green]Top Transfer Targets:[/bold green]")
+    for pos in ["GK", "DEF", "MID", "FWD"]:
+        targets = analysis.top_picks[
+            (analysis.top_picks["position"] == pos) &
+            (~analysis.top_picks["player_id"].isin(squad))
+        ].head(3)
+
+        console.print(f"\n[cyan]{pos}:[/cyan]")
+        for _, t in targets.iterrows():
+            console.print(f"  • {t['name']} ({t['team']}) £{t['price']:.1f}m - {t['xPts']:.1f} xPts")
 
 
 def main():

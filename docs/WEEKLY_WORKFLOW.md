@@ -8,14 +8,17 @@ Simple commands to run each week before the FPL deadline.
 # Your team ID
 TEAM_ID=7954125
 
+# Fetch latest data (refreshes API data)
+uv run fpl.py v2-fetch
+
 # Quick analysis (1 minute)
-uv run fpl v2-quick
+uv run fpl.py v2-quick
 
 # Full analysis with your team (3 minutes)
-uv run fpl v2-analyze $TEAM_ID
+uv run fpl.py v2-analyze $TEAM_ID
 
 # Deep analysis (5 minutes, 50k sims)
-uv run fpl v2-deep $TEAM_ID
+uv run fpl.py v2-deep $TEAM_ID
 ```
 
 ## Weekly Schedule
@@ -23,19 +26,20 @@ uv run fpl v2-deep $TEAM_ID
 ### Thursday/Friday (After press conferences)
 ```bash
 # 1. Refresh data and check for injury news
-uv run fpl v2-quick
+uv run fpl.py v2-fetch
+uv run fpl.py v2-quick
 
 # 2. Get captain recommendations
-uv run fpl v2-captain $TEAM_ID
+uv run fpl.py v2-captain $TEAM_ID
 
 # 3. Check transfer targets
-uv run fpl v2-transfers $TEAM_ID
+uv run fpl.py v2-transfers $TEAM_ID
 ```
 
 ### Saturday (Before deadline)
 ```bash
 # Full deep analysis with 50k simulations
-uv run fpl v2-deep $TEAM_ID
+uv run fpl.py v2-deep $TEAM_ID
 ```
 
 ---

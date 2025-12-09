@@ -42,7 +42,40 @@ Your Odds API key is already configured: `18405dde82249ca0a31950d7819767c7`
 
 ## Usage 🎮
 
-### 🖥️ GUI Application (NEW!) - Interactive Web Interface
+### ⚡ V2 Monte Carlo System (NEW!)
+
+The v2 system uses Monte Carlo simulation with Dixon-Coles modeling for more accurate predictions.
+
+```bash
+# Your FPL Team ID (find it in your FPL URL)
+TEAM_ID=7954125
+
+# Fetch latest data (refreshes FPL API data)
+uv run fpl.py v2-fetch
+
+# Quick analysis - top picks across all positions (1 min)
+uv run fpl.py v2-quick
+
+# Full team analysis with captain & transfer recommendations (3 min)
+uv run fpl.py v2-analyze $TEAM_ID
+
+# Deep analysis with 50k simulations for difficult captain calls (5 min)
+uv run fpl.py v2-deep $TEAM_ID
+
+# Quick captain recommendation
+uv run fpl.py v2-captain $TEAM_ID
+
+# Transfer suggestions by position
+uv run fpl.py v2-transfers $TEAM_ID
+```
+
+**V2 Key Features:**
+- **Dixon-Coles Model**: Bivariate Poisson with τ correction for accurate match predictions
+- **Monte Carlo Simulation**: 10k-50k simulations per analysis
+- **Odds Integration**: Logit blending with bookmaker odds when available
+- **Captain Win Rate**: Shows which player wins the most simulations, not just highest EV
+
+### 🖥️ GUI Application - Interactive Web Interface
 
 Launch the **graphical user interface** with clickable elements, dropdowns, and visual team display:
 
@@ -291,13 +324,32 @@ For issues or questions, please open a GitHub issue or contact the maintainer.
 ## 🚀 Quick Command Reference
 
 ```bash
-# Show all available commands
-uv run help.py
+# ============ V2 MONTE CARLO SYSTEM (RECOMMENDED) ============
+TEAM_ID=7954125
 
+# Fetch latest data
+uv run fpl.py v2-fetch
+
+# Quick analysis (top picks)
+uv run fpl.py v2-quick
+
+# Full team analysis
+uv run fpl.py v2-analyze $TEAM_ID
+
+# Deep analysis (50k sims)
+uv run fpl.py v2-deep $TEAM_ID
+
+# Captain recommendation
+uv run fpl.py v2-captain $TEAM_ID
+
+# Transfer suggestions
+uv run fpl.py v2-transfers $TEAM_ID
+
+# ============ ORIGINAL SYSTEM ============
 # Check system status
 uv run fpl.py status
 
-# Fetch latest data
+# Fetch latest data (original)
 uv run fpl.py fetch-data
 
 # Get recommendations
@@ -306,11 +358,8 @@ uv run fpl.py recommend
 # Build optimal team
 uv run fpl.py build-team
 
-# Analyze your FPL team (NEW: simplified syntax!)
+# Analyze your FPL team
 uv run fpl.py my-team 7954125
-
-# Test Odds API
-uv run test_odds_api.py
 ```
 
 Remember: With `uv`, you just type `uv run filename.py` - no need for `python`!
