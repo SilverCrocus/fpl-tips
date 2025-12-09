@@ -2704,6 +2704,13 @@ def v2_analyze(team_id, simulations, num_transfers):
     already_recommended = set()
     post_transfer_squad = list(squad)  # Copy of squad to modify
 
+    # Track team counts for 3-player-per-team rule
+    team_counts = {}
+    for pid in squad:
+        if pid in players:
+            team = players[pid].team
+            team_counts[team] = team_counts.get(team, 0) + 1
+
     table = Table(title=f"Recommended Transfers ({num_transfers})")
     table.add_column("", style="dim", width=3)
     table.add_column("Out", style="red")
@@ -2716,18 +2723,51 @@ def v2_analyze(team_id, simulations, num_transfers):
 
     total_gain = 0
     for i, weak in enumerate(squad_data[:num_transfers], 1):
-        # Find best replacement not in squad AND not already recommended
+        # Get the team of the player being transferred out
+        out_team = players[weak["id"]].team if weak["id"] in players else None
+
+        # Find best replacement that:
+        # 1. Same position
+        # 2. Not already in squad
+        # 3. Not already recommended
+        # 4. Doesn't violate 3-player-per-team rule
         targets = analysis.top_picks[
             (analysis.top_picks["position"] == weak["pos"]) &
             (~analysis.top_picks["player_id"].isin(squad)) &
             (~analysis.top_picks["player_id"].isin(already_recommended))
         ]
 
-        if not targets.empty:
-            best = targets.iloc[0]
+        # Filter for team constraint
+        valid_target = None
+        for _, target in targets.iterrows():
+            target_pid = target["player_id"]
+            if target_pid in players:
+                target_team = players[target_pid].team
+                # Check if adding this player would exceed 3 from their team
+                # Account for the player being removed
+                current_count = team_counts.get(target_team, 0)
+                if target_team == out_team:
+                    # Same team swap - no net change
+                    valid_target = target
+                    break
+                elif current_count < 3:
+                    # Can add this player
+                    valid_target = target
+                    break
+                # else: skip this player, would exceed 3 from team
+
+        if valid_target is not None:
+            best = valid_target
             gain = best["xPts"] - weak["xPts"]
             total_gain += gain
             already_recommended.add(best["player_id"])
+
+            # Update team counts
+            if out_team:
+                team_counts[out_team] = team_counts.get(out_team, 1) - 1
+            target_team = players[best["player_id"]].team if best["player_id"] in players else None
+            if target_team:
+                team_counts[target_team] = team_counts.get(target_team, 0) + 1
 
             # Update post-transfer squad
             post_transfer_squad.remove(weak["id"])
